@@ -21,7 +21,8 @@ app.use(helmet({
 // Extra origins can be added without a code change: CLIENT_URL="https://a.com,https://b.com"
 const allowedOrigins = [
     'http://localhost:4200',
-    'https://kingslionessfrontend.onrender.com',
+    'https://kingslioness.com',
+    'https://www.kingslioness.com',
     ...(process.env.CLIENT_URL || '').split(',').map((u) => u.trim().replace(/\/$/, '')).filter(Boolean)
 ];
 
