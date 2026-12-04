@@ -2,7 +2,7 @@ const { Wallet, WalletTransaction, ApplicationSetting, Notification, AuditLog } 
 const { ids, HttpError } = require('./helpers');
 
 const DEFAULTS = {
-  returns: { enabled: false, inputMode: 'daily', dailyPercent: 0.3, monthlyPercent: 9, daysBasis: 'calendar', base: 'earned', minBalance: 100000, frequency: 'daily', startDate: null,
+  returns: { enabled: false, inputMode: 'daily', dailyPercent: 0.3, monthlyPercent: 9, daysBasis: 'calendar', base: 'deposit', planDays: 30, minBalance: 100000, frequency: 'daily', startDate: null,
     conditions: 'Returns are a calculated program benefit under the published terms. They are not guaranteed and may be changed or withdrawn.' },
   // Separate program: a monthly % of the principal held, credited to earned income at month end.
   principalReturn: { enabled: false, percent: 2, minPrincipal: 100000,
@@ -27,6 +27,9 @@ const daysIn = (d) => new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1,
 // inputMode 'daily': admin types the daily % directly. 'monthly': monthly % is divided into days.
 const dailyPercent = (r, d = new Date()) => (r.inputMode === 'monthly' ? (Number(r.monthlyPercent) || 0) / (r.daysBasis === 'fixed30' ? 30 : daysIn(d)) : Number(r.dailyPercent) || 0);
 // Which wallet field the daily earning is calculated on: principal, balance (total) or earned (earning wallet).
+// 'deposit' = each principal deposit earns daily for planDays (default 30) counted from its own deposit date.
+const planDays = (r) => Math.min(3650, Math.max(1, Math.floor(Number(r?.planDays) || 30)));
+const planPercent = (r) => (r.inputMode === 'monthly' ? (Number(r.monthlyPercent) || 0) / planDays(r) : Number(r.dailyPercent) || 0);
 const baseField = (r) => (r?.base === 'balance' || r?.base === 'earned' ? r.base : 'principal');
 const pad = (n) => String(n).padStart(2, '0');
 const todayStr = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; // server-local date
@@ -80,7 +83,7 @@ async function credit(session, { userId, amount, type, note, relatedId, bucket =
   return { wallet: w, tx };
 }
 // policy: 'principal_first' | 'earned_first' | 'principal' | 'earned' | explicit split
-async function debit(session, { userId, amount, type, note, relatedId, policy = 'principal_first', split, totals = {} }) {
+async function debit(session, { userId, amount, type, note, relatedId, policy = 'principal_first', split, totals = {}, allowNegative = false }) {
   const w = await Wallet.findOne({ user: userId }).session(session);
   if (!w) throw new HttpError(404, 'Wallet not found');
   let p; let e;
@@ -89,8 +92,11 @@ async function debit(session, { userId, amount, type, note, relatedId, policy = 
   else if (policy === 'earned') { p = 0; e = amount; }
   else if (policy === 'earned_first') { e = Math.min(w.earned, amount); p = amount - e; }
   else { p = Math.min(w.principal, amount); e = amount - p; }
-  if (amount < 1 || p + e !== amount || p > w.principal || e > w.earned) throw new HttpError(400, 'Insufficient balance');
-  const nw = await Wallet.findOneAndUpdate({ user: userId, principal: { $gte: p }, earned: { $gte: e } },
+  // Only an admin adjustment may take a wallet below zero (allowNegative). Any later credit first pays the negative amount off.
+  if (allowNegative && !split && policy !== 'principal' && policy !== 'earned') { p = Math.min(Math.max(w.principal, 0), amount); e = amount - p; }
+  if (amount < 1 || p + e !== amount || (!allowNegative && (p > w.principal || e > w.earned))) throw new HttpError(400, 'Insufficient balance');
+  const guard = allowNegative ? { user: userId } : { user: userId, principal: { $gte: p }, earned: { $gte: e } };
+  const nw = await Wallet.findOneAndUpdate(guard,
     { $inc: { balance: -amount, principal: -p, earned: -e, ...totals } }, { new: true, session });
   if (!nw) throw new HttpError(409, 'Balance changed, please try again');
   const [tx] = await WalletTransaction.create([{ user: userId, wallet: nw._id, reference: ids.txn(), type, direction: 'debit', amount, balanceAfter: nw.balance, principalDelta: -p, earnedDelta: -e, note, relatedId }], { session });
@@ -99,4 +105,4 @@ async function debit(session, { userId, amount, type, note, relatedId, policy = 
 const notify = (session, userId, title, body, link) => Notification.create([{ user: userId, title, body, link }], { session });
 const notifyAdmin = (title, body, link) => Notification.create({ forAdmin: true, title, body, link });
 const audit = (actor, action, target, reason, meta, ip) => AuditLog.create({ actor, action, target, reason, meta, ip });
-module.exports = { getSettings, credit, debit, notify, notifyAdmin, audit, DEFAULTS, dailyPercent, baseField, daysIn, lockInfo, lockDate, calcFees, todayStr, monthStr, isLastDayOfMonth };
+module.exports = { getSettings, credit, debit, notify, notifyAdmin, audit, DEFAULTS, dailyPercent, planDays, planPercent, baseField, daysIn, lockInfo, lockDate, calcFees, todayStr, monthStr, isLastDayOfMonth };

@@ -2,7 +2,7 @@ const jwt = require('jsonwebtoken');
 const multer = require('multer');
 const path = require('path');
 const crypto = require('crypto');
-const { User } = require('../models');
+const { User, Vendor } = require('../models');
 const { HttpError } = require('../utils/helpers');
 
 const sign = (u) => jwt.sign({ id: u._id, role: u.role }, process.env.JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES || '7d' });
@@ -15,6 +15,20 @@ async function auth(req, res, next) {
     if (!u) throw new HttpError(401, 'Invalid session');
     if (u.status !== 'active') throw new HttpError(403, 'Account suspended');
     req.user = u; next();
+  } catch (e) { next(e.status ? e : new HttpError(401, 'Invalid or expired token')); }
+}
+// Vendors have their own login and their own kind of token (role 'vendor'), so a vendor token never works on customer or admin routes and the reverse.
+const signVendor = (v) => jwt.sign({ id: v._id, role: 'vendor' }, process.env.JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES || '7d' });
+async function vendorAuth(req, res, next) {
+  try {
+    const h = req.headers.authorization || '';
+    if (!h.startsWith('Bearer ')) throw new HttpError(401, 'Authentication required');
+    const p = jwt.verify(h.slice(7), process.env.JWT_SECRET);
+    if (p.role !== 'vendor') throw new HttpError(403, 'Forbidden');
+    const v = await Vendor.findById(p.id);
+    if (!v) throw new HttpError(401, 'Invalid session');
+    if (v.status === 'blocked') throw new HttpError(403, 'This vendor account is blocked. Please contact support.');
+    req.vendor = v; next();
   } catch (e) { next(e.status ? e : new HttpError(401, 'Invalid or expired token')); }
 }
 const role = (r) => (req, res, next) => (req.user?.role === r ? next() : next(new HttpError(403, 'Forbidden')));
@@ -43,7 +57,9 @@ const store = multer.diskStorage({
 });
 const upload = multer({ storage: store, limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (req, f, cb) => (['image/png', 'image/jpeg', 'image/webp', 'application/pdf'].includes(f.mimetype) ? cb(null, true) : cb(new HttpError(400, 'Only PNG, JPG, WEBP or PDF files are allowed'))) });
+const uploadImage = multer({ storage: store, limits: { fileSize: 5 * 1024 * 1024, files: 6 },
+  fileFilter: (req, f, cb) => (['image/png', 'image/jpeg', 'image/webp'].includes(f.mimetype) ? cb(null, true) : cb(new HttpError(400, 'Only PNG, JPG or WEBP images are allowed'))) });
 // voice notes: recorded in the browser (webm/mp4) or picked from the phone (WhatsApp .opus/.ogg, .m4a, .mp3, .aac, .wav)
 const uploadAudio = multer({ storage: store, limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: (req, f, cb) => (/^audio\//.test(f.mimetype) || ['video/webm', 'video/mp4', 'application/ogg'].includes(f.mimetype) || /\.(opus|ogg|oga|m4a|mp3|aac|wav|webm|amr|3gp)$/i.test(f.originalname || '') ? cb(null, true) : cb(new HttpError(400, 'Please attach an audio file (mp3, m4a, ogg/opus, wav, webm)'))) });
-module.exports = { sign, auth, role, validate, idem, errorHandler, upload, uploadAudio };
+module.exports = { signVendor, vendorAuth, sign, auth, role, validate, idem, errorHandler, upload, uploadImage, uploadAudio };

@@ -1,9 +1,9 @@
 const r = require('express').Router();
 const { z } = require('zod');
-const { Service, Booking, Banner, Deposit, PaymentAccount, Withdrawal, Transfer, BankAccount, Wallet, WalletTransaction, DailyReturn, MonthlyReturn, Referral, ReferralCommission, Notification, User } = require('../models');
+const { Service, Booking, Banner, Deposit, PaymentAccount, Withdrawal, Transfer, BankAccount, Wallet, WalletTransaction, DailyReturn, MonthlyReturn, Vendor, EarningPlan, Referral, ReferralCommission, Notification, User } = require('../models');
 const { ids, HttpError, asyncH, withTx, enc, page, inr, fmtDate } = require('../utils/helpers');
 const { auth, validate, idem, upload, uploadAudio } = require('../middleware');
-const { getSettings, credit, debit, notify, notifyAdmin, dailyPercent, baseField, daysIn, lockInfo, calcFees, todayStr } = require('../utils/ledger');
+const { getSettings, credit, debit, notify, notifyAdmin, dailyPercent, planPercent, planDays, baseField, daysIn, lockInfo, calcFees, todayStr } = require('../utils/ledger');
 
 // ---------------- public ----------------
 r.get('/services', asyncH(async (req, res) => res.json(await Service.find({ active: true }).sort({ order: 1 }))));
@@ -28,6 +28,19 @@ r.get('/program-info', asyncH(async (req, res) => {
 }));
 r.get('/banners', asyncH(async (req, res) => res.json(await Banner.find({ active: true }).sort({ order: 1, createdAt: -1 }).select('image title subtitle link'))));
 r.get('/referral/check/:code', asyncH(async (req, res) => { const u = await User.findOne({ referralCode: req.params.code.toUpperCase() }); res.json({ valid: !!u }); }));
+
+// ---------------- vendors (approved ones only) ----------------
+// Public: anyone can browse vendors, also before logging in. Only approved vendors are listed.
+// Search by pincode and/or any words in the address, city, company or vendor name, or description.
+const rxEsc = (t) => String(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+r.get('/vendors', asyncH(async (req, res) => {
+  const q = { status: 'active' }; const text = String(req.query.q || '').trim().slice(0, 80); const pin = String(req.query.pincode || '').replace(/\D/g, '').slice(0, 6);
+  if (pin) q.pincode = new RegExp('^' + pin);
+  if (text) { const rx = new RegExp(rxEsc(text), 'i'); q.$or = ['address', 'city', 'companyName', 'name', 'description', 'pincode', 'menu.name'].map((f) => ({ [f]: rx })); }
+  const items = await Vendor.find(q).sort({ companyName: 1 }).limit(200);
+  res.json(items.map((v) => ({ id: v._id, vendorId: v.vendorId, companyName: v.companyName, name: v.name, mobile: v.mobile, address: v.address, city: v.city, pincode: v.pincode, description: v.description, images: v.images || [],
+    location: v.location?.lat != null ? { lat: v.location.lat, lng: v.location.lng } : null, menu: (v.menu || []).map((m) => ({ name: m.name, price: m.price, note: m.note })) })));
+}));
 
 r.use(auth);
 
@@ -65,20 +78,27 @@ r.get('/wallet', asyncH(async (req, res) => {
     WalletTransaction.find({ user: req.user._id }).sort({ createdAt: -1 }).limit(8), DailyReturn.findOne({ user: req.user._id, date: todayStr() })]);
   if (!w) throw new HttpError(404, 'Wallet not found');
   const lock = lockInfo(s.wallet.principalLock, w);
-  const withdrawable = lock.locked ? w.earned : w.balance;
+  const withdrawable = Math.max(0, lock.locked ? w.earned : w.balance);
   const nd = new Date(); const monthEnd = new Date(nd.getFullYear(), nd.getMonth() + 1, 0).toISOString().slice(0, 10);
-  const baseKey = baseField(s.returns); const base = w[baseKey]; const dp = dailyPercent(s.returns);
-  const qualifies = base >= Math.max(1, s.returns.minBalance); const eligible = s.returns.enabled && qualifies;
+  // Earning shown to the user. "deposit" mode: every principal deposit has its own plan that earns daily for N days from the deposit date.
+  const isPlan = s.returns.base === 'deposit';
+  const dp = isPlan ? planPercent(s.returns) : dailyPercent(s.returns);
+  const addDays = (str, n) => new Date(Date.UTC(...str.split('-').map((x, i) => (i === 1 ? Number(x) - 1 : Number(x))), 0) + n * 864e5).toISOString().slice(0, 10);
+  const plans = isPlan ? (await EarningPlan.find({ user: req.user._id }).sort({ createdAt: -1 }).limit(50)).map((p) => ({ _id: p._id, principal: p.principal, startDate: p.startDate, endDate: addDays(p.startDate, p.days), days: p.days, paidDays: p.paidDays, totalPaid: p.totalPaid, status: p.status, perDay: Math.floor((p.principal * dp) / 100) })) : [];
+  const live = plans.filter((p) => p.status === 'active');
+  const baseKey = isPlan ? 'deposit' : baseField(s.returns);
+  const base = isPlan ? live.reduce((a, p) => a + p.principal, 0) : w[baseKey];
+  const qualifies = isPlan ? live.length > 0 : base >= Math.max(1, s.returns.minBalance); const eligible = s.returns.enabled && qualifies;
   // What the admin's rate pays on the chosen base, shown to the user even before the program is switched on.
-  const perDay = qualifies ? Math.floor((base * dp) / 100) : 0;
-  const perMonth = qualifies ? (s.returns.inputMode === 'monthly' ? Math.floor((base * Number(s.returns.monthlyPercent || 0)) / 100) : perDay * daysIn(new Date())) : 0;
+  const perDay = isPlan ? live.reduce((a, p) => a + p.perDay, 0) : (qualifies ? Math.floor((base * dp) / 100) : 0);
+  const perMonth = isPlan ? perDay * planDays(s.returns) : (qualifies ? (s.returns.inputMode === 'monthly' ? Math.floor((base * Number(s.returns.monthlyPercent || 0)) / 100) : perDay * daysIn(new Date())) : 0);
   const start = new Date(); start.setHours(0, 0, 0, 0);
   const [refAll, refToday] = await Promise.all([WalletTransaction.aggregate([{ $match: { user: req.user._id, type: 'referral' } }, { $group: { _id: null, v: { $sum: '$amount' } } }]),
     WalletTransaction.aggregate([{ $match: { user: req.user._id, type: 'referral', createdAt: { $gte: start } } }, { $group: { _id: null, v: { $sum: '$amount' } } }])]);
   const pr = s.principalReturn; const expectedMonth = pr.enabled && w.principal >= Math.max(1, pr.minPrincipal) ? Math.floor((w.principal * Number(pr.percent)) / 100) : 0;
   res.json({ wallet: w, lock: { ...lock, withdrawable }, expectedMonthEnd: expectedMonth,
     settings: { returnsEnabled: s.returns.enabled, inputMode: s.returns.inputMode, daysBasis: s.returns.daysBasis, base: s.returns.base, principalReturn: s.principalReturn, nextMonthEnd: monthEnd, monthlyPercent: s.returns.monthlyPercent, dailyPercent: dp, minWithdrawal: s.wallet.minWithdrawal, tds: s.wallet.tds, service: s.wallet.service, principalLock: s.wallet.principalLock },
-    earning: { baseKey, baseAmount: base, perDay, perMonth, qualifies, minBalance: s.returns.minBalance, totalEarned: w.totalReturns || 0 },
+    earning: { baseKey, baseAmount: base, perDay, perMonth, qualifies, plans, planDays: planDays(s.returns), minBalance: s.returns.minBalance, totalEarned: w.totalReturns || 0 },
     referralIncome: { today: refToday[0]?.v || 0, total: refAll[0]?.v || 0, display: s.referral.earning?.display === 'overall' ? 'overall' : 'daily' },
     todayReturn: today ? today.amount : eligible ? perDay : 0, todayCredited: !!today, recent });
 }));
@@ -127,7 +147,7 @@ r.post('/wallet/withdrawals', validate(z.object({ amount: amt, bankId: z.string(
   const wd = await withTx(async (ses) => {
     const w = await Wallet.findOne({ user: req.user._id }).session(ses);
     const lock = lockInfo(s.wallet.principalLock, w);
-    const withdrawable = lock.locked ? w.earned : w.balance;
+    const withdrawable = Math.max(0, lock.locked ? w.earned : w.balance);
     if (amount > withdrawable) throw new HttpError(400, lock.locked
       ? `Your principal is locked${lock.unlockAt ? ' until ' + fmtDate(lock.unlockAt) : ''}. Only earned income can be withdrawn now: ${inr(w.earned)} available.`
       : 'Insufficient balance');
@@ -228,6 +248,7 @@ r.get('/referrals', asyncH(async (req, res) => {
       return { name: x.referred.name, userId: x.referred.userId, joined: x.referred.createdAt, status: c.length ? 'active' : 'registered', children,
         commission: c.filter((k) => k.status === 'approved').reduce((a, b) => a + b.amount, 0), pendingCommission: c.filter((k) => k.status === 'pending').reduce((a, b) => a + b.amount, 0), commissionStatus: c[0]?.status || '—' }; }) });
 }));
+
 
 // ---------------- nominee ----------------
 const nomineeSchema = z.object({ name: z.string().trim().min(2).max(80), relation: z.string().trim().min(2).max(40), mobile: z.string().regex(/^[6-9]\d{9}$/, 'Enter a valid 10-digit mobile').optional().or(z.literal('')),

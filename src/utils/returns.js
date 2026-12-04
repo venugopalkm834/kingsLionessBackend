@@ -1,7 +1,44 @@
-const { Wallet, DailyReturn, MonthlyReturn, Referral } = require('../models');
+const { Wallet, DailyReturn, MonthlyReturn, Referral, EarningPlan, PlanCredit } = require('../models');
 const { withTx, inr } = require('./helpers');
-const { getSettings, credit, notify, dailyPercent, baseField, todayStr, monthStr, isLastDayOfMonth } = require('./ledger');
+const { getSettings, credit, notify, dailyPercent, planDays, planPercent, baseField, todayStr, monthStr, isLastDayOfMonth } = require('./ledger');
 const { addCommission } = require('./referral');
+
+const dayNo = (str) => { const [y, m, d] = str.split('-').map(Number); return Date.UTC(y, m - 1, d) / 864e5; };
+const addDays = (str, n) => { const t = new Date((dayNo(str) + n) * 864e5); return t.toISOString().slice(0, 10); };
+
+// Called when a PRINCIPAL deposit is approved: opens its earning plan (only while earning is on and set to "each deposit").
+async function openPlan(ses, dep) {
+  const s = (await getSettings()).returns;
+  if (!s.enabled || s.base !== 'deposit' || dep.target === 'earned' || dep.amount < Math.max(1, s.minBalance)) return null;
+  const [p] = await EarningPlan.create([{ user: dep.user, deposit: dep._id, principal: dep.amount, startDate: todayStr(), days: planDays(s) }], { session: ses });
+  return p;
+}
+
+// Each active plan earns once per day for its `days` days. Day 1 is credited the morning after the deposit, day 30 thirty days after it.
+// If a run was missed, the next run pays the missed days. The unique (plan, day) index makes paying a day twice impossible.
+async function creditPlans(s, date) {
+  const pct = planPercent(s); let credited = 0; let duplicates = 0; let total = 0; let plans = 0;
+  for await (const p of EarningPlan.find({ status: 'active' }).cursor()) {
+    plans++;
+    const due = Math.min(p.days, dayNo(date) - dayNo(p.startDate));
+    for (let day = p.paidDays + 1; day <= due; day++) {
+      const amount = Math.floor((p.principal * pct) / 100);
+      try {
+        await withTx(async (ses) => {
+          await PlanCredit.create([{ plan: p._id, user: p.user, day, date, amount }], { session: ses });
+          await DailyReturn.findOneAndUpdate({ user: p.user, date }, { $inc: { amount, basis: p.principal }, $setOnInsert: { ratePercent: pct, monthlyPercent: s.inputMode === 'monthly' ? s.monthlyPercent : null } }, { upsert: true, session: ses });
+          if (amount > 0) await credit(ses, { userId: p.user, amount, type: 'return', bucket: 'earned', note: `Daily earning ${pct.toFixed(4)}% on deposit of ${inr(p.principal)} (day ${day} of ${p.days})`, relatedId: `${p._id}:${day}`, totals: { totalReturns: amount } });
+          await EarningPlan.updateOne({ _id: p._id }, { $max: { paidDays: day }, $inc: { totalPaid: amount }, ...(day >= p.days ? { $set: { status: 'done' } } : {}) }, { session: ses });
+          if (amount > 0) await notify(ses, p.user, 'Daily earning credited', `${inr(amount)} · day ${day} of ${p.days} on your deposit of ${inr(p.principal)}`, '/wallet');
+        });
+        credited++; total += amount;
+      } catch (e) {
+        if (e.code === 11000 || /E11000/.test(e.message)) { duplicates++; await EarningPlan.updateOne({ _id: p._id }, { $max: { paidDays: day } }); } else throw e;
+      }
+    }
+  }
+  return { mode: 'per_deposit', plans, dailyPercent: pct, credited, duplicates, total };
+}
 
 // DAILY earning: the admin sets a daily % (or a monthly % that is split into days). Credited every day to EARNED income.
 // Idempotent: the unique (user, date) index makes a second run on the same day a no-op per user.
@@ -11,6 +48,7 @@ async function creditDaily() {
   if (s.startDate && date < s.startDate) return { skipped: 'Program has not started yet', date };
   const pct = dailyPercent(s);
   if (!(pct > 0)) return { skipped: 'Daily percentage is 0', date };
+  if (s.base === 'deposit') return { date, ...(await creditPlans(s, date)) };
   const base = baseField(s); // 'principal' | 'balance' | 'earned'
   let credited = 0; let duplicates = 0; let total = 0;
   for await (const w of Wallet.find({ [base]: { $gte: Math.max(1, s.minBalance) } }).cursor()) {
@@ -83,4 +121,4 @@ async function runDailyReturns() {
   out.referralCommissions = await runDailyReferral(out.date || todayStr());
   return out;
 }
-module.exports = { runDailyReturns, runMonthEnd };
+module.exports = { openPlan, creditPlans, runDailyReturns, runMonthEnd };

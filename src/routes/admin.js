@@ -4,9 +4,19 @@ const M = require('../models');
 const { HttpError, asyncH, withTx, page, dec, inr } = require('../utils/helpers');
 const { auth, role, validate, upload } = require('../middleware');
 const { getSettings, credit, debit, notify, audit, dailyPercent, lockInfo, lockDate } = require('../utils/ledger');
-const { runDailyReturns, runMonthEnd } = require('../utils/returns');
+const { runDailyReturns, runMonthEnd, openPlan } = require('../utils/returns');
 const { approveCommission, addCommission, depositCommission } = require('../utils/referral');
 r.use(auth, role('admin'));
+// ---- Vendors: approve, block or remove ----
+r.get('/vendors', asyncH(async (req, res) => res.json(await list(M.Vendor, req, { search: ['companyName', 'name', 'mobile', 'address', 'pincode', 'vendorId'] }))));
+r.patch('/vendors/:id', validate(z.object({ status: z.enum(['pending', 'active', 'blocked']) })), asyncH(async (req, res) => {
+  const v = await M.Vendor.findByIdAndUpdate(req.params.id, { status: req.body.status }, { new: true }); if (!v) throw new HttpError(404, 'Vendor not found');
+  await audit(req.user._id, 'vendor.' + req.body.status, v.vendorId, null, { company: v.companyName }, req.ip); res.json(v);
+}));
+r.delete('/vendors/:id', asyncH(async (req, res) => {
+  const v = await M.Vendor.findByIdAndDelete(req.params.id); if (!v) throw new HttpError(404, 'Vendor not found');
+  await audit(req.user._id, 'vendor.delete', v.vendorId, null, { company: v.companyName }, req.ip); res.json({ ok: true });
+}));
 // ---- Notification sound (applies to every user and admin) ----
 const multer = require('multer');
 const soundUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 600 * 1024 } });
@@ -137,7 +147,9 @@ r.patch('/users/:id', validate(userEdit), asyncH(async (req, res) => {
   const out = u.toObject(); delete out.passwordHash; res.json(out);
 }));
 // ---------------- services ----------------
-const svcSchema = z.object({ name: z.string().min(2), description: z.string().max(400).optional(), items: z.union([z.array(z.string()), z.string()]).optional(),
+// WhatsApp number for ONE service. Digits only; a 10-digit Indian mobile gets 91 added. Empty = the service uses the general contact number.
+const waNumber = z.string().optional().transform((v) => { const d = String(v || '').replace(/\D/g, ''); if (d === '' && String(v || '').trim() !== '') return 'x'; return /^[6-9]\d{9}$/.test(d) ? '91' + d : d; }).refine((d) => d === '' || /^\d{8,15}$/.test(d), 'Enter a valid WhatsApp number (10 digits for India, or with the country code)');
+const svcSchema = z.object({ whatsapp: waNumber, name: z.string().min(2), description: z.string().max(400).optional(), items: z.union([z.array(z.string()), z.string()]).optional(),
   active: z.coerce.boolean().optional(), allowCustom: z.coerce.boolean().optional(), order: z.coerce.number().optional() });
 const parseSvc = (b) => { const d = svcSchema.parse(b); if (typeof d.items === 'string') d.items = d.items.split('\n').map((s) => s.trim()).filter(Boolean); return d; };
 const slug = (n) => n.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
@@ -204,6 +216,7 @@ r.patch('/deposits/:id', validate(z.object({ status: z.enum(['approved', 'reject
     const d = await M.Deposit.findOneAndUpdate({ _id: req.params.id, status: 'pending' }, { status: req.body.status, remarks: req.body.remarks, reviewedBy: req.user._id }, { new: true, session: s });
     if (!d) throw new HttpError(409, 'Already processed');
     if (d.status === 'approved') await credit(s, { userId: d.user, amount: d.amount, bucket: d.target === 'earned' ? 'earned' : 'principal', touchDeposit: d.target !== 'earned', lockUntil: d.target !== 'earned' ? lockUntil : null, type: 'deposit', note: `Deposit approved (${d.target === 'earned' ? 'earned' : 'principal'} wallet)`, relatedId: String(d._id), totals: { totalDeposits: d.amount } });
+    if (d.status === 'approved' && d.target !== 'earned') await openPlan(s, d); // principal deposit: starts its own 30-day earning plan
     await notify(s, d.user, `Deposit ${d.status}`, d.remarks || inr(d.amount), '/wallet'); return d;
   });
   if (out.status === 'approved') await depositCommission(out, req.user._id).catch((e) => console.error('deposit commission', e));
@@ -283,17 +296,17 @@ r.get('/wallets/lookup/:ref', asyncH(async (req, res) => {
   const w = await M.Wallet.findOne({ user: u._id }); res.json({ name: u.name, userId: u.userId, mobile: u.mobile, balance: w?.balance || 0, principal: w?.principal || 0, earned: w?.earned || 0 });
 }));
 // Admin adds or deducts money in a user's wallet. A reason is mandatory and every adjustment is written to the audit log and the user's ledger.
-r.post('/wallets/adjust', validate(z.object({ ref: z.string().min(3), direction: z.enum(['credit', 'debit']), bucket: z.enum(['auto', 'principal', 'earned']).default('auto'), amount: z.coerce.number().int().min(1), reason: z.string().min(5).max(300) })), asyncH(async (req, res) => {
-  const { direction, bucket, amount, reason } = req.body;
+r.post('/wallets/adjust', validate(z.object({ ref: z.string().min(3), direction: z.enum(['credit', 'debit']), bucket: z.enum(['auto', 'principal', 'earned']).default('auto'), amount: z.coerce.number().int().min(1), reason: z.string().min(5).max(300), allowNegative: z.boolean().default(false) })), asyncH(async (req, res) => {
+  const { direction, bucket, amount, reason, allowNegative } = req.body;
   const u = await findByRef(req.body.ref);
   const out = await withTx(async (s) => {
     const o = direction === 'credit'
       ? await credit(s, { userId: u._id, amount, bucket: bucket === 'earned' ? 'earned' : 'principal', touchDeposit: bucket !== 'earned', type: 'adjustment', note: 'Admin credit: ' + reason })
-      : await debit(s, { userId: u._id, amount, policy: bucket === 'auto' ? 'principal_first' : bucket, type: 'adjustment', note: 'Admin deduction: ' + reason });
+      : await debit(s, { userId: u._id, amount, policy: bucket === 'auto' ? 'principal_first' : bucket, type: 'adjustment', allowNegative, note: 'Admin deduction: ' + reason });
     await notify(s, u._id, direction === 'credit' ? 'Funds added to your wallet' : 'Funds deducted from your wallet', `${inr(amount)} · ${reason}`, '/wallet');
     return o;
   });
-  await audit(req.user._id, 'wallet.adjust', u.userId, reason, { direction, bucket, amount }, req.ip);
+  await audit(req.user._id, 'wallet.adjust', u.userId, reason, { direction, bucket, amount, allowNegative: !!allowNegative }, req.ip);
   res.json({ balance: out.wallet.balance, principal: out.wallet.principal, earned: out.wallet.earned });
 }));
 r.get('/audit-logs', asyncH(async (req, res) => res.json(await list(M.AuditLog, req, { populate: { path: 'actor', select: 'name' }, search: ['action', 'target', 'reason'], keys: [] }))));
@@ -351,7 +364,7 @@ const pct = (max) => z.coerce.number().min(0).max(max);
 const feeRow = z.object({ enabled: z.boolean(), label: z.string().min(1).max(40), percent: pct(50) });
 r.get('/settings', asyncH(async (req, res) => { const s = await getSettings(); res.json({ ...s, preview: { dailyPercent: dailyPercent(s.returns) } }); }));
 r.put('/settings', validate(z.object({
-  returns: z.object({ enabled: z.boolean(), inputMode: z.enum(['daily', 'monthly']).default('daily'), dailyPercent: pct(10).default(0), monthlyPercent: pct(60), daysBasis: z.enum(['calendar', 'fixed30']), base: z.enum(['principal', 'balance', 'earned']), minBalance: z.coerce.number().int().min(0), frequency: z.literal('daily').default('daily'), startDate: z.string().nullable().optional(), conditions: z.string().max(1500) }),
+  returns: z.object({ enabled: z.boolean(), inputMode: z.enum(['daily', 'monthly']).default('daily'), dailyPercent: pct(10).default(0), monthlyPercent: pct(60), daysBasis: z.enum(['calendar', 'fixed30']), base: z.enum(['deposit', 'principal', 'balance', 'earned']).default('deposit'), planDays: z.coerce.number().int().min(1).max(3650).default(30), minBalance: z.coerce.number().int().min(0), frequency: z.literal('daily').default('daily'), startDate: z.string().nullable().optional(), conditions: z.string().max(1500) }),
   principalReturn: z.object({ enabled: z.boolean(), percent: pct(100), minPrincipal: z.coerce.number().int().min(0), conditions: z.string().max(1500) }),
   referral: z.object({ enabled: z.boolean(), bookingEnabled: z.boolean().default(true), percent: pct(50), basis: z.literal('booking_amount').default('booking_amount'), eligibleActivity: z.enum(['first_completed_booking', 'every_completed_booking']), autoApprove: z.boolean(),
     deposit: z.object({ enabled: z.boolean(), mode: z.enum(['percent', 'fixed']).default('percent'), percent: pct(50), fixedAmount: z.coerce.number().int().min(0).default(0), eligible: z.enum(['first_deposit', 'every_deposit']), minAmount: z.coerce.number().int().min(0) }),

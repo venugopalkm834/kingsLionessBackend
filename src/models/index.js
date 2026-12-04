@@ -24,7 +24,7 @@ const User = model('User', userSchema);
 // principal = deposits / transfers received / admin credits.  earned = daily returns + referral commissions.
 const Wallet = model('Wallet', new Schema({
   user: { ...ref('User'), unique: true }, walletId: { type: String, unique: true },
-  balance: { type: Number, default: 0, min: 0 }, principal: { type: Number, default: 0, min: 0 }, earned: { type: Number, default: 0, min: 0 },
+  balance: { type: Number, default: 0 }, principal: { type: Number, default: 0 }, earned: { type: Number, default: 0 }, // may be negative after an admin deduction
   lastDepositAt: Date, lockUntil: Date, lockManual: { type: Boolean, default: false },
   totalDeposits: { type: Number, default: 0 }, totalWithdrawals: { type: Number, default: 0 },
   totalReturns: { type: Number, default: 0 }, totalTransfers: { type: Number, default: 0 },
@@ -40,7 +40,7 @@ txSchema.index({ user: 1, createdAt: -1 });
 const WalletTransaction = model('WalletTransaction', txSchema); // append-only: no update/delete routes exist
 
 const Service = model('Service', new Schema({
-  name: { type: String, required: true }, slug: { type: String, unique: true }, description: String, image: String,
+  name: { type: String, required: true }, slug: { type: String, unique: true }, description: String, image: String, whatsapp: { type: String, default: '' },
   items: [String], active: { type: Boolean, default: true }, allowCustom: { type: Boolean, default: false }, order: { type: Number, default: 0 },
 }, T));
 
@@ -101,6 +101,23 @@ const ReferralCommission = model('ReferralCommission', new Schema({
 const dr = new Schema({ user: ref('User'), date: String, basis: Number, monthlyPercent: Number, ratePercent: Number, amount: Number }, T);
 dr.index({ user: 1, date: 1 }, { unique: true }); // a second credit for the same user and day is impossible
 const DailyReturn = model('DailyReturn', dr);
+// One earning plan per approved PRINCIPAL deposit: it earns every day for `days` days counted from the deposit date (not the calendar month).
+const EarningPlan = model('EarningPlan', new Schema({ user: { ...ref('User'), index: true }, deposit: { ...ref('Deposit'), unique: true }, principal: Number, startDate: String, days: { type: Number, default: 30 },
+  paidDays: { type: Number, default: 0 }, totalPaid: { type: Number, default: 0 }, status: { type: String, enum: ['active', 'done'], default: 'active', index: true } }, T));
+const pcs = new Schema({ plan: ref('EarningPlan'), user: ref('User'), day: Number, date: String, amount: Number }, T);
+pcs.index({ plan: 1, day: 1 }, { unique: true }); // each plan day can be credited only once
+const PlanCredit = model('PlanCredit', pcs);
+// Vendors: businesses that register on their own, sign in with mobile + password (separate from customers and admins),
+// and fill in location, description and a menu card. Customers browse the approved ones.
+const Vendor = model('Vendor', new Schema({
+  vendorId: { type: String, unique: true }, companyName: { type: String, required: true }, name: { type: String, required: true },
+  mobile: { type: String, required: true, unique: true }, passwordHash: { type: String, select: false },
+  address: String, city: String, pincode: { type: String, index: true }, description: String,
+  location: { lat: Number, lng: Number },
+  menu: [{ name: String, price: String, note: String }],
+  images: [String], // photos of the business, max 6
+  status: { type: String, enum: ['pending', 'active', 'blocked'], default: 'pending', index: true },
+}, T));
 const mr = new Schema({ user: ref('User'), month: String, basis: Number, percent: Number, amount: Number }, T);
 mr.index({ user: 1, month: 1 }, { unique: true }); // one month-end credit per user per month
 const MonthlyReturn = model('MonthlyReturn', mr);
@@ -111,4 +128,4 @@ const Notification = model('Notification', new Schema({
 const ApplicationSetting = model('ApplicationSetting', new Schema({ key: { type: String, unique: true }, data: Schema.Types.Mixed }, T));
 const AuditLog = model('AuditLog', new Schema({ actor: ref('User'), action: String, target: String, reason: String, meta: Schema.Types.Mixed, ip: String }, T));
 
-module.exports = { User, PaymentAccount, Banner, Wallet, WalletTransaction, Service, Booking, Deposit, Withdrawal, Transfer, BankAccount, Referral, ReferralCommission, DailyReturn, MonthlyReturn, Notification, ApplicationSetting, AuditLog };
+module.exports = { Vendor, EarningPlan, PlanCredit, User, PaymentAccount, Banner, Wallet, WalletTransaction, Service, Booking, Deposit, Withdrawal, Transfer, BankAccount, Referral, ReferralCommission, DailyReturn, MonthlyReturn, Notification, ApplicationSetting, AuditLog };

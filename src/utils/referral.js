@@ -24,6 +24,7 @@ async function addCommission({ referrer, referred, kind, key, basis, percent, fi
   } catch (e) { if (e.code === 11000) return null; throw e; }
 }
 async function depositCommission(dep, actorId) {
+  if (dep.target === 'earned') return null; // a deposit into the EARNING wallet never pays referral commission; only principal deposits do
   const s = (await getSettings()).referral; const d = s.deposit;
   const fixed = d?.mode === 'fixed';
   if (!s.enabled || !d?.enabled || !(fixed ? Number(d.fixedAmount) > 0 : Number(d.percent) > 0)) return null;
