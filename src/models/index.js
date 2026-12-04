@@ -109,6 +109,8 @@ pcs.index({ plan: 1, day: 1 }, { unique: true }); // each plan day can be credit
 const PlanCredit = model('PlanCredit', pcs);
 // Vendors: businesses that register on their own, sign in with mobile + password (separate from customers and admins),
 // and fill in location, description and a menu card. Customers browse the approved ones.
+// Uploaded images/audio are kept here as well as on disk, so they survive a redeploy on hosts with a temporary disk (Render free plan).
+const UploadedFile = model('UploadedFile', new Schema({ name: { type: String, unique: true, index: true }, mime: String, size: Number, data: { type: Buffer, select: false } }, T));
 const Vendor = model('Vendor', new Schema({
   vendorId: { type: String, unique: true }, companyName: { type: String, required: true }, name: { type: String, required: true },
   mobile: { type: String, required: true, unique: true }, passwordHash: { type: String, select: false },
@@ -128,4 +130,4 @@ const Notification = model('Notification', new Schema({
 const ApplicationSetting = model('ApplicationSetting', new Schema({ key: { type: String, unique: true }, data: Schema.Types.Mixed }, T));
 const AuditLog = model('AuditLog', new Schema({ actor: ref('User'), action: String, target: String, reason: String, meta: Schema.Types.Mixed, ip: String }, T));
 
-module.exports = { Vendor, EarningPlan, PlanCredit, User, PaymentAccount, Banner, Wallet, WalletTransaction, Service, Booking, Deposit, Withdrawal, Transfer, BankAccount, Referral, ReferralCommission, DailyReturn, MonthlyReturn, Notification, ApplicationSetting, AuditLog };
+module.exports = { UploadedFile, Vendor, EarningPlan, PlanCredit, User, PaymentAccount, Banner, Wallet, WalletTransaction, Service, Booking, Deposit, Withdrawal, Transfer, BankAccount, Referral, ReferralCommission, DailyReturn, MonthlyReturn, Notification, ApplicationSetting, AuditLog };

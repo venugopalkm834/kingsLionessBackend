@@ -2,7 +2,7 @@ const jwt = require('jsonwebtoken');
 const multer = require('multer');
 const path = require('path');
 const crypto = require('crypto');
-const { User, Vendor } = require('../models');
+const { User, Vendor, UploadedFile } = require('../models');
 const { HttpError } = require('../utils/helpers');
 
 const sign = (u) => jwt.sign({ id: u._id, role: u.role }, process.env.JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES || '7d' });
@@ -51,10 +51,21 @@ const errorHandler = (err, req, res, next) => {
 // UPLOAD_DIR lets a hosted server keep uploads on a persistent disk (see DEPLOY.md). Default: ./uploads
 const uploadDir = process.env.UPLOAD_DIR || path.join(__dirname, '../../uploads');
 require('fs').mkdirSync(uploadDir, { recursive: true });
-const store = multer.diskStorage({
-  destination: uploadDir,
-  filename: (req, f, cb) => cb(null, crypto.randomBytes(12).toString('hex') + path.extname(f.originalname || '').toLowerCase().replace(/[^.a-z0-9]/g, '')),
-});
+// Files are written to disk (fast) and also saved in MongoDB, so they are not lost when the host wipes its disk on a redeploy.
+const store = {
+  _handleFile(req, file, cb) {
+    const name = crypto.randomBytes(12).toString('hex') + path.extname(file.originalname || '').toLowerCase().replace(/[^.a-z0-9]/g, '');
+    const chunks = []; let size = 0;
+    file.stream.on('data', (c) => { chunks.push(c); size += c.length; });
+    file.stream.on('error', cb);
+    file.stream.on('end', async () => {
+      const data = Buffer.concat(chunks); const dest = path.join(uploadDir, name);
+      try { await UploadedFile.create({ name, mime: file.mimetype, size, data }); } catch (e) { return cb(e); }
+      require('fs').writeFile(dest, data, () => cb(null, { destination: uploadDir, filename: name, path: dest, size }));
+    });
+  },
+  _removeFile(req, file, cb) { UploadedFile.deleteOne({ name: file.filename }).catch(() => {}); require('fs').unlink(file.path, () => cb(null)); },
+};
 const upload = multer({ storage: store, limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (req, f, cb) => (['image/png', 'image/jpeg', 'image/webp', 'application/pdf'].includes(f.mimetype) ? cb(null, true) : cb(new HttpError(400, 'Only PNG, JPG, WEBP or PDF files are allowed'))) });
 const uploadImage = multer({ storage: store, limits: { fileSize: 5 * 1024 * 1024, files: 6 },

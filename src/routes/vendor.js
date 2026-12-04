@@ -1,7 +1,7 @@
 const r = require('express').Router();
 const bcrypt = require('bcryptjs');
 const { z } = require('zod');
-const { Vendor } = require('../models');
+const { Vendor, UploadedFile } = require('../models');
 const { ids, HttpError, asyncH } = require('../utils/helpers');
 const { signVendor, vendorAuth, validate, uploadImage } = require('../middleware');
 const fs = require('fs'); const pathMod = require('path');
@@ -50,7 +50,7 @@ r.put('/me', validate(details), asyncH(async (req, res) => {
 // Photos: up to 6 per vendor. They save at once (separate from the details form).
 r.post('/me/images', uploadImage.array('images', 6), asyncH(async (req, res) => {
   const v = req.vendor; const files = req.files || [];
-  const drop = () => files.forEach((f) => fs.unlink(f.path, () => {}));
+  const drop = () => files.forEach((f) => { fs.unlink(f.path, () => {}); UploadedFile.deleteOne({ name: f.filename }).catch(() => {}); });
   if (!files.length) throw new HttpError(400, 'Choose at least one image');
   if ((v.images || []).length + files.length > 6) { drop(); throw new HttpError(400, 'You can keep up to 6 photos. Remove one first.'); }
   v.images = [...(v.images || []), ...files.map((f) => '/uploads/' + f.filename)]; await v.save(); res.json(own(v));
@@ -59,6 +59,7 @@ r.post('/me/images/remove', validate(z.object({ path: z.string().min(1) })), asy
   const v = req.vendor; const p = req.body.path;
   if (!(v.images || []).includes(p)) throw new HttpError(404, 'Photo not found');
   v.images = v.images.filter((x) => x !== p); await v.save();
+  UploadedFile.deleteOne({ name: pathMod.basename(p) }).catch(() => {});
   fs.unlink(pathMod.join(process.env.UPLOAD_DIR || pathMod.join(__dirname, '../../uploads'), pathMod.basename(p)), () => {});
   res.json(own(v));
 }));

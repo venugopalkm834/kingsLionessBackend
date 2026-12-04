@@ -44,6 +44,18 @@ app.use('/uploads', express.static(
         setHeaders: (r) => r.set('X-Content-Type-Options', 'nosniff')
     }
 ));
+// A file that is no longer on the disk (the host wiped it on a redeploy) is served from MongoDB and put back on the disk.
+const SAFE_MIME = /^(image\/(png|jpeg|webp|gif)|audio\/[\w.+-]+|video\/(webm|mp4)|application\/(pdf|ogg))$/;
+app.get('/uploads/:name', async (req, res, next) => {
+    try {
+        const name = path.basename(req.params.name); if (!/^[\w.-]+$/.test(name)) return next();
+        const f = await require('./models').UploadedFile.findOne({ name }).select('+data');
+        if (!f || !f.data) return next();
+        res.set({ 'Content-Type': SAFE_MIME.test(f.mime || '') ? f.mime : 'application/octet-stream', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'public, max-age=86400' });
+        res.send(f.data);
+        require('fs').writeFile(path.join(uploadDir, name), f.data, () => {});
+    } catch (e) { next(e); }
+});
 
 app.get('/api/health', (req, res) => {
     res.json({ ok: true });
