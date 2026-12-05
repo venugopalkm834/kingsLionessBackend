@@ -1,11 +1,12 @@
 const r = require('express').Router();
 const bcrypt = require('bcryptjs');
 const { z } = require('zod');
-const { Vendor, UploadedFile } = require('../models');
-const { ids, HttpError, asyncH } = require('../utils/helpers');
-const { signVendor, vendorAuth, validate, uploadImage } = require('../middleware');
+const { Vendor, UploadedFile, VendorTxn, VendorWithdrawal } = require('../models');
+const { ids, HttpError, asyncH, enc, inr } = require('../utils/helpers');
+const { newVendorId, vdebit } = require('../utils/vendorWallet');
+const { signVendor, vendorAuth, validate, uploadImage, upload } = require('../middleware');
 const fs = require('fs'); const pathMod = require('path');
-const { notifyAdmin } = require('../utils/ledger');
+const { notifyAdmin, getSettings } = require('../utils/ledger');
 
 const mobile = z.string().regex(/^[6-9]\d{9}$/, 'Enter a valid 10-digit mobile');
 const pw = z.string().min(8).regex(/[A-Za-z]/, 'needs a letter').regex(/\d/, 'needs a number');
@@ -19,7 +20,7 @@ const own = (v) => ({ id: v._id, vendorId: v.vendorId, companyName: v.companyNam
 r.post('/register', validate(z.object({ companyName: z.string().trim().min(2).max(100), name: z.string().trim().min(2).max(80), mobile, address: z.string().trim().min(5).max(300), password: pw })), asyncH(async (req, res) => {
   const b = req.body;
   if (await Vendor.exists({ mobile: b.mobile })) throw new HttpError(409, 'A vendor with this mobile number is already registered. Please sign in.');
-  const v = await Vendor.create({ vendorId: 'VND' + ids.refCode().slice(0, 6), companyName: b.companyName, name: b.name, mobile: b.mobile, address: b.address, passwordHash: await bcrypt.hash(b.password, 12), status: AUTO ? 'active' : 'pending' });
+  const v = await Vendor.create({ vendorId: await newVendorId(), companyName: b.companyName, name: b.name, mobile: b.mobile, address: b.address, passwordHash: await bcrypt.hash(b.password, 12), status: AUTO ? 'active' : 'pending' });
   await notifyAdmin('New vendor registered', `${v.companyName} (${v.name}, ${v.mobile})${AUTO ? '' : ' is waiting for approval'}`, '/admin/vendors').catch(() => {});
   res.status(201).json({ token: signVendor(v), vendor: own(v) });
 }));
@@ -62,6 +63,47 @@ r.post('/me/images/remove', validate(z.object({ path: z.string().min(1) })), asy
   UploadedFile.deleteOne({ name: pathMod.basename(p) }).catch(() => {});
   fs.unlink(pathMod.join(process.env.UPLOAD_DIR || pathMod.join(__dirname, '../../uploads'), pathMod.basename(p)), () => {});
   res.json(own(v));
+}));
+// ---------------- wallet ----------------
+const commissionOf = (v, s) => (v.commissionPercent == null ? Number(s.vendor.commissionPercent) || 0 : v.commissionPercent);
+const bankOut = (b) => (b && b.last4 ? { holderName: b.holderName, bankName: b.bankName, masked: '•••• ' + b.last4, ifsc: b.ifsc, type: b.type, passbook: b.passbook || '' } : null);
+r.get('/wallet', asyncH(async (req, res) => {
+  const v = req.vendor; const s = await getSettings();
+  const [txns, wds, pend] = await Promise.all([
+    VendorTxn.find({ vendor: v._id }).sort({ createdAt: -1 }).limit(60),
+    VendorWithdrawal.find({ vendor: v._id }).sort({ createdAt: -1 }).limit(60),
+    VendorWithdrawal.aggregate([{ $match: { vendor: v._id, status: 'pending' } }, { $group: { _id: null, t: { $sum: '$amount' } } }]),
+  ]);
+  res.json({ vendorId: v.vendorId, companyName: v.companyName, balance: v.balance || 0, totalReceived: v.totalReceived || 0, totalWithdrawn: v.totalWithdrawn || 0, pending: pend[0]?.t || 0,
+    commissionPercent: commissionOf(v, s), minWithdrawal: s.vendor.minWithdrawal, bank: bankOut(v.bank),
+    transactions: txns.map((t) => ({ _id: t._id, type: t.type, amount: t.amount, balanceAfter: t.balanceAfter, note: t.note, createdAt: t.createdAt })),
+    withdrawals: wds.map((w) => ({ _id: w._id, amount: w.amount, commissionPercent: w.commissionPercent, commission: w.commission, net: w.net, status: w.status, remarks: w.remarks, bank: w.bank?.last4 ? w.bank.bankName + ' •••• ' + w.bank.last4 : '', createdAt: w.createdAt, processedAt: w.processedAt })) });
+}));
+const bankSchema = z.object({ holderName: z.string().trim().min(2).max(80), bankName: z.string().trim().min(2).max(80), accountNumber: z.string().regex(/^\d{9,18}$/, 'Account number must be 9 to 18 digits'),
+  ifsc: z.string().regex(/^[A-Za-z]{4}0[A-Za-z0-9]{6}$/, 'Invalid IFSC (example: HDFC0001234)'), type: z.enum(['savings', 'current']).default('savings') });
+// Save or replace the bank details. The passbook (photo or PDF) is optional here; keeping the old one if none is sent.
+r.put('/bank', upload.single('passbook'), validate(bankSchema), asyncH(async (req, res) => {
+  const b = req.body; const v = req.vendor;
+  v.bank = { holderName: b.holderName, bankName: b.bankName, accountEnc: enc(b.accountNumber), last4: b.accountNumber.slice(-4), ifsc: b.ifsc.toUpperCase(), type: b.type, passbook: req.file ? '/uploads/' + req.file.filename : v.bank?.passbook };
+  await v.save(); await notifyAdmin('Vendor bank details updated', `${v.companyName} (${v.vendorId})`, '/admin/vendors').catch(() => {});
+  res.json(bankOut(v.bank));
+}));
+r.post('/bank/passbook', upload.single('passbook'), asyncH(async (req, res) => {
+  if (!req.file) throw new HttpError(400, 'Choose the passbook photo or PDF'); const v = req.vendor;
+  if (!v.bank?.last4) throw new HttpError(400, 'Save your bank details first');
+  const passbook = '/uploads/' + req.file.filename; await Vendor.updateOne({ _id: v._id }, { $set: { 'bank.passbook': passbook } }); res.json(bankOut({ ...v.bank.toObject(), passbook }));
+}));
+// A withdrawal takes the money out of the wallet at once (so it cannot be spent twice) and waits for the admin. A rejection puts it back.
+r.post('/withdraw', validate(z.object({ amount: z.coerce.number().int().min(1) })), asyncH(async (req, res) => {
+  const v = await Vendor.findById(req.vendor._id).select('+bank.accountEnc'); const s = await getSettings(); const amount = req.body.amount;
+  if (!v.bank?.last4 || !v.bank.accountEnc) throw new HttpError(400, 'Add your bank details first');
+  if (amount < s.vendor.minWithdrawal) throw new HttpError(400, `Minimum withdrawal is ${inr(s.vendor.minWithdrawal)}`);
+  if (amount > (v.balance || 0)) throw new HttpError(400, 'Insufficient wallet balance');
+  const pct = commissionOf(v, s); const commission = Math.round((amount * pct) / 100); const net = amount - commission;
+  await vdebit(v._id, amount, 'withdrawal', 'Withdrawal request', 'vendor');
+  const w = await VendorWithdrawal.create({ vendor: v._id, amount, commissionPercent: pct, commission, net, bank: { holderName: v.bank.holderName, bankName: v.bank.bankName, accountEnc: v.bank.accountEnc, last4: v.bank.last4, ifsc: v.bank.ifsc, type: v.bank.type, passbook: v.bank.passbook } });
+  await notifyAdmin('Vendor withdrawal request', `${v.companyName} (${v.vendorId}) — ${inr(amount)}`, '/admin/vendor-withdrawals').catch(() => {});
+  res.status(201).json({ _id: w._id, amount, commission, net, status: w.status });
 }));
 r.post('/password', validate(z.object({ current: z.string().min(1), password: pw })), asyncH(async (req, res) => {
   const v = await Vendor.findById(req.vendor._id).select('+passwordHash');

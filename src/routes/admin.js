@@ -4,14 +4,43 @@ const M = require('../models');
 const { HttpError, asyncH, withTx, page, dec, inr } = require('../utils/helpers');
 const { auth, role, validate, upload } = require('../middleware');
 const { getSettings, credit, debit, notify, audit, dailyPercent, lockInfo, lockDate } = require('../utils/ledger');
+const { vcredit, vdebit } = require('../utils/vendorWallet');
 const { runDailyReturns, runMonthEnd, openPlan } = require('../utils/returns');
 const { approveCommission, addCommission, depositCommission } = require('../utils/referral');
 r.use(auth, role('admin'));
 // ---- Vendors: approve, block or remove ----
 r.get('/vendors', asyncH(async (req, res) => res.json(await list(M.Vendor, req, { search: ['companyName', 'name', 'mobile', 'address', 'pincode', 'vendorId'] }))));
-r.patch('/vendors/:id', validate(z.object({ status: z.enum(['pending', 'active', 'blocked']) })), asyncH(async (req, res) => {
-  const v = await M.Vendor.findByIdAndUpdate(req.params.id, { status: req.body.status }, { new: true }); if (!v) throw new HttpError(404, 'Vendor not found');
-  await audit(req.user._id, 'vendor.' + req.body.status, v.vendorId, null, { company: v.companyName }, req.ip); res.json(v);
+r.patch('/vendors/:id', validate(z.object({ status: z.enum(['pending', 'active', 'blocked']).optional(), commissionPercent: z.union([z.coerce.number().min(0).max(100), z.null()]).optional() }).refine((b) => b.status !== undefined || b.commissionPercent !== undefined, 'Nothing to change')), asyncH(async (req, res) => {
+  const v = await M.Vendor.findByIdAndUpdate(req.params.id, req.body, { new: true }); if (!v) throw new HttpError(404, 'Vendor not found');
+  const what = req.body.status !== undefined ? 'vendor.' + req.body.status : 'vendor.commission';
+  await audit(req.user._id, what, v.vendorId, null, { company: v.companyName, ...req.body }, req.ip); res.json(v);
+}));
+// Credit the money a vendor has earned (or take it back). Every change is in the vendor's statement and the audit log.
+r.post('/vendors/:id/wallet', validate(z.object({ direction: z.enum(['credit', 'debit']), amount: z.coerce.number().int().min(1), reason: z.string().min(3).max(300) })), asyncH(async (req, res) => {
+  const { direction, amount, reason } = req.body; const v = await M.Vendor.findById(req.params.id); if (!v) throw new HttpError(404, 'Vendor not found');
+  const out = direction === 'credit' ? await vcredit(v._id, amount, 'credit', reason, 'admin') : await vdebit(v._id, amount, 'debit', reason, 'admin');
+  await audit(req.user._id, 'vendor.wallet_' + direction, v.vendorId, reason, { amount }, req.ip); res.json({ balance: out.balance });
+}));
+r.get('/vendors/:id/transactions', asyncH(async (req, res) => res.json(await M.VendorTxn.find({ vendor: req.params.id }).sort({ createdAt: -1 }).limit(100))));
+// ---- Vendor withdrawals: the admin approves (after paying) or rejects (money goes back to the vendor wallet) ----
+r.get('/vendor-withdrawals', asyncH(async (req, res) => {
+  const o = await list(M.VendorWithdrawal, req, { populate: { path: 'vendor', select: 'vendorId companyName name mobile' } });
+  o.items = o.items.map((w) => ({ _id: w._id, vendor: w.vendor, amount: w.amount, commissionPercent: w.commissionPercent, commission: w.commission, net: w.net, status: w.status, remarks: w.remarks,
+    bank: w.bank?.last4 ? { holderName: w.bank.holderName, bankName: w.bank.bankName, masked: '•••• ' + w.bank.last4, ifsc: w.bank.ifsc, type: w.bank.type, passbook: w.bank.passbook || '' } : null, createdAt: w.createdAt, processedAt: w.processedAt })); res.json(o);
+}));
+r.patch('/vendor-withdrawals/:id', validate(z.object({ status: z.enum(['approved', 'rejected']), remarks: z.string().max(300).optional() })), asyncH(async (req, res) => {
+  const { status, remarks } = req.body; if (status === 'rejected' && !remarks?.trim()) throw new HttpError(400, 'Write the reason for rejecting');
+  // only a pending request can be decided, and only once
+  const w = await M.VendorWithdrawal.findOneAndUpdate({ _id: req.params.id, status: 'pending' }, { status, remarks, processedAt: new Date() }, { new: true });
+  if (!w) throw new HttpError(409, 'This request was already decided');
+  if (status === 'approved') await M.Vendor.updateOne({ _id: w.vendor }, { $inc: { totalWithdrawn: w.net } });
+  else await vcredit(w.vendor, w.amount, 'refund', 'Withdrawal rejected: ' + remarks, 'admin');
+  await audit(req.user._id, 'vendor_withdrawal.' + status, String(w._id), remarks, { amount: w.amount, net: w.net }, req.ip); res.json({ ok: true });
+}));
+r.get('/vendor-withdrawals/:id/reveal', asyncH(async (req, res) => {
+  const w = await M.VendorWithdrawal.findById(req.params.id).select('+bank.accountEnc').populate('vendor', 'companyName vendorId'); if (!w) throw new HttpError(404, 'Request not found');
+  await audit(req.user._id, 'vendor_bank.reveal', String(w._id), null, { vendor: w.vendor?.vendorId }, req.ip);
+  res.json({ holderName: w.bank.holderName, bankName: w.bank.bankName, accountNumber: dec(w.bank.accountEnc), ifsc: w.bank.ifsc, type: w.bank.type, owner: w.vendor?.companyName });
 }));
 r.delete('/vendors/:id', asyncH(async (req, res) => {
   const v = await M.Vendor.findByIdAndDelete(req.params.id); if (!v) throw new HttpError(404, 'Vendor not found');
@@ -314,7 +343,7 @@ r.get('/audit-logs', asyncH(async (req, res) => res.json(await list(M.AuditLog, 
 // ---------------- bank accounts ----------------
 r.get('/banks', asyncH(async (req, res) => {
   const o = await list(M.BankAccount, req, { populate: { path: 'user', select: uref }, search: ['bankName', 'holderName', 'last4'] });
-  o.items = o.items.map((b) => ({ _id: b._id, user: b.user, holderName: b.holderName, bankName: b.bankName, masked: '•••• ' + b.last4, ifsc: b.ifsc, type: b.type, status: b.status, remarks: b.remarks, createdAt: b.createdAt })); res.json(o);
+  o.items = o.items.map((b) => ({ _id: b._id, user: b.user, holderName: b.holderName, bankName: b.bankName, masked: '•••• ' + b.last4, ifsc: b.ifsc, type: b.type, status: b.status, remarks: b.remarks, passbook: b.passbook || '', createdAt: b.createdAt })); res.json(o);
 }));
 r.patch('/banks/:id', validate(z.object({ status: z.enum(['verified', 'rejected']), remarks: z.string().max(300).optional() })), asyncH(async (req, res) => {
   const b = await M.BankAccount.findByIdAndUpdate(req.params.id, req.body, { new: true }); if (!b) throw new HttpError(404, 'Bank account not found');
@@ -325,7 +354,7 @@ r.patch('/banks/:id', validate(z.object({ status: z.enum(['verified', 'rejected'
 r.get('/banks/:id/reveal', asyncH(async (req, res) => {
   const b = await M.BankAccount.findById(req.params.id).populate('user', 'name userId'); if (!b) throw new HttpError(404, 'Bank account not found');
   await audit(req.user._id, 'bank.reveal', String(b._id), null, { user: b.user?.userId }, req.ip);
-  res.json({ holderName: b.holderName, bankName: b.bankName, accountNumber: dec(b.accountEnc), ifsc: b.ifsc, type: b.type, owner: b.user?.name });
+  res.json({ holderName: b.holderName, bankName: b.bankName, accountNumber: dec(b.accountEnc), ifsc: b.ifsc, type: b.type, owner: b.user?.name, passbook: b.passbook || '' });
 }));
 
 // ---------------- referrals ----------------
@@ -371,6 +400,7 @@ r.put('/settings', validate(z.object({
     earning: z.object({ enabled: z.boolean(), percent: pct(50), payout: z.enum(['daily', 'month_end']).default('month_end'), display: z.enum(['daily', 'overall']).default('daily') }) }),
   wallet: z.object({ minWithdrawal: z.coerce.number().int().min(100), minDeposit: z.coerce.number().int().min(100), methods: z.array(z.string()).min(1), depositInstructions: z.string().max(600),
     tds: feeRow, service: feeRow, principalLock: z.object({ enabled: z.boolean(), mode: z.enum(['days', 'date']), days: z.coerce.number().int().min(0).max(3650), date: z.string().nullable().optional() }) }),
+  vendor: z.object({ commissionPercent: pct(100).default(10), minWithdrawal: z.coerce.number().int().min(100).default(50000) }).default({}),
   contact: z.object({ whatsapp: z.string().regex(/^\d{8,15}$/, 'WhatsApp number: digits only with country code, e.g. 919876543210'), message: z.string().max(200), phone: z.string().max(40), email: z.string().max(120), address: z.string().max(200) }),
   legalReviewConfirmed: z.boolean().optional() })), asyncH(async (req, res) => {
   const { legalReviewConfirmed, ...data } = req.body; const cur = await getSettings();

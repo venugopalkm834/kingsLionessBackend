@@ -32,6 +32,7 @@ connect().then(async () => {
     console.warn('\n!! MongoDB is not a replica set: running WITHOUT transactions (fine for local testing only).\n!! Use the replica set in docker-compose.yml or MongoDB Atlas for production.\n');
   }
   // Copies any file already on the disk into MongoDB (once), so files uploaded before this version are protected from the next wipe too.
+  require('./utils/vendorWallet').backfillVendorIds().then((n) => n && console.log('Gave ' + n + ' vendor(s) a KL series ID')).catch((e) => console.warn('vendor id backfill:', e.message));
   backfillUploads().catch((e) => console.warn('upload backfill:', e.message));
   // Runs daily at 00:10 server time; does nothing unless an admin switched the program on. Same-day reruns cannot double credit.
   cron.schedule('10 0 * * *', () => runDailyReturns().then((r) => console.log('daily returns', r)).catch(console.error));

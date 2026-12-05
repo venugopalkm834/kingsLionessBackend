@@ -11,6 +11,7 @@ const DEFAULTS = {
     deposit: { enabled: false, mode: 'percent', percent: 5, fixedAmount: 0, eligible: 'first_deposit', minAmount: 0 },
     // commission on what each referred user earns; `display` = how the user wallet shows referral commission (daily-wise or overall)
     earning: { enabled: false, percent: 5, payout: 'month_end', display: 'daily' } },
+  vendor: { commissionPercent: 10, minWithdrawal: 50000 }, // commission kept by the platform on every vendor withdrawal
   wallet: {
     minWithdrawal: 50000, minDeposit: 10000, methods: ['UPI', 'Bank Transfer', 'NEFT/IMPS'], depositInstructions: 'Pay to the account shown by support, then upload the payment proof.',
     tds: { enabled: true, label: 'TDS', percent: 2 }, service: { enabled: true, label: 'Service charges', percent: 2 },

@@ -210,17 +210,24 @@ r.get('/wallet/monthly-returns', paged(MonthlyReturn, (req) => ({ user: req.user
 
 // ---------------- bank accounts ----------------
 const bankSchema = z.object({ holderName: z.string().min(2).max(80), bankName: z.string().min(2).max(80), accountNumber: z.string().regex(/^\d{9,18}$/, 'Account number must be 9 to 18 digits'),
-  ifsc: z.string().regex(/^[A-Za-z]{4}0[A-Za-z0-9]{6}$/, 'Invalid IFSC (example: HDFC0001234)'), type: z.enum(['savings', 'current']).default('savings'), isDefault: z.boolean().optional() });
-const maskBank = (b) => ({ _id: b._id, holderName: b.holderName, bankName: b.bankName, masked: '•••• ' + b.last4, ifsc: b.ifsc, type: b.type, isDefault: !!b.isDefault, status: b.status, remarks: b.remarks });
+  ifsc: z.string().regex(/^[A-Za-z]{4}0[A-Za-z0-9]{6}$/, 'Invalid IFSC (example: HDFC0001234)'), type: z.enum(['savings', 'current']).default('savings'), isDefault: z.union([z.boolean(), z.enum(['true', 'false']).transform((v) => v === 'true')]).optional() });
+const maskBank = (b) => ({ _id: b._id, holderName: b.holderName, bankName: b.bankName, masked: '•••• ' + b.last4, ifsc: b.ifsc, type: b.type, isDefault: !!b.isDefault, status: b.status, remarks: b.remarks, passbook: b.passbook || '' });
 r.get('/banks', asyncH(async (req, res) => res.json((await BankAccount.find({ user: req.user._id }).sort({ createdAt: -1 })).map(maskBank))));
-r.post('/banks', validate(bankSchema), asyncH(async (req, res) => {
+r.post('/banks', upload.single('passbook'), validate(bankSchema), asyncH(async (req, res) => {
   const b = req.body; const count = await BankAccount.countDocuments({ user: req.user._id });
   if (count >= 5) throw new HttpError(400, 'Maximum 5 bank accounts');
   const isDefault = !!b.isDefault || count === 0; if (isDefault) await BankAccount.updateMany({ user: req.user._id }, { isDefault: false });
   const acc = await BankAccount.create({ user: req.user._id, holderName: b.holderName.trim(), bankName: b.bankName.trim(), accountEnc: enc(b.accountNumber), last4: b.accountNumber.slice(-4),
-    ifsc: b.ifsc.toUpperCase(), type: b.type, isDefault });
+    ifsc: b.ifsc.toUpperCase(), type: b.type, isDefault, passbook: req.file ? '/uploads/' + req.file.filename : undefined });
   await notifyAdmin('Bank account to verify', `${req.user.name} — ${b.bankName}`, '/admin/banks');
   res.status(201).json(maskBank(acc));
+}));
+// add or replace the passbook of an account that is already saved
+r.post('/banks/:id/passbook', upload.single('passbook'), asyncH(async (req, res) => {
+  if (!req.file) throw new HttpError(400, 'Choose the passbook photo or PDF');
+  const b = await BankAccount.findOne({ _id: req.params.id, user: req.user._id }); if (!b) throw new HttpError(404, 'Bank account not found');
+  b.passbook = '/uploads/' + req.file.filename; await b.save();
+  await notifyAdmin('Bank passbook added', `${req.user.name} — ${b.bankName}`, '/admin/banks'); res.json(maskBank(b));
 }));
 r.patch('/banks/:id/default', asyncH(async (req, res) => {
   const b = await BankAccount.findOne({ _id: req.params.id, user: req.user._id }); if (!b) throw new HttpError(404, 'Bank account not found');

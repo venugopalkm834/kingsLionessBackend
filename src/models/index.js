@@ -88,6 +88,7 @@ const BankAccount = model('BankAccount', new Schema({
   user: { ...ref('User'), index: true }, holderName: String, bankName: String, accountEnc: String, last4: String, ifsc: String,
   type: { type: String, enum: ['savings', 'current'], default: 'savings' }, isDefault: Boolean,
   status: { type: String, enum: ['pending', 'verified', 'rejected'], default: 'pending' }, remarks: String,
+  passbook: String, // photo or PDF of the bank passbook / first page, shown to the admin when verifying
 }, T));
 
 const Referral = model('Referral', new Schema({ referrer: { ...ref('User'), index: true }, referred: { ...ref('User'), unique: true } }, T));
@@ -111,6 +112,7 @@ const PlanCredit = model('PlanCredit', pcs);
 // and fill in location, description and a menu card. Customers browse the approved ones.
 // Uploaded images/audio are kept here as well as on disk, so they survive a redeploy on hosts with a temporary disk (Render free plan).
 const UploadedFile = model('UploadedFile', new Schema({ name: { type: String, unique: true, index: true }, mime: String, size: Number, data: { type: Buffer, select: false } }, T));
+const Counter = model('Counter', new Schema({ _id: String, seq: { type: Number, default: 0 } }));
 const Vendor = model('Vendor', new Schema({
   vendorId: { type: String, unique: true }, companyName: { type: String, required: true }, name: { type: String, required: true },
   mobile: { type: String, required: true, unique: true }, passwordHash: { type: String, select: false },
@@ -118,6 +120,10 @@ const Vendor = model('Vendor', new Schema({
   location: { lat: Number, lng: Number },
   menu: [{ name: String, price: String, note: String }],
   images: [String], // photos of the business, max 6
+  // wallet: money the admin credits to the vendor (paise). The vendor withdraws it after the admin approves.
+  balance: { type: Number, default: 0 }, totalReceived: { type: Number, default: 0 }, totalWithdrawn: { type: Number, default: 0 },
+  commissionPercent: { type: Number, default: null }, // null = use the default from Settings
+  bank: { holderName: String, bankName: String, accountEnc: { type: String, select: false }, last4: String, ifsc: String, type: { type: String, enum: ['savings', 'current'], default: 'savings' }, passbook: String },
   status: { type: String, enum: ['pending', 'active', 'blocked'], default: 'pending', index: true },
 }, T));
 const mr = new Schema({ user: ref('User'), month: String, basis: Number, percent: Number, amount: Number }, T);
@@ -130,4 +136,12 @@ const Notification = model('Notification', new Schema({
 const ApplicationSetting = model('ApplicationSetting', new Schema({ key: { type: String, unique: true }, data: Schema.Types.Mixed }, T));
 const AuditLog = model('AuditLog', new Schema({ actor: ref('User'), action: String, target: String, reason: String, meta: Schema.Types.Mixed, ip: String }, T));
 
-module.exports = { UploadedFile, Vendor, EarningPlan, PlanCredit, User, PaymentAccount, Banner, Wallet, WalletTransaction, Service, Booking, Deposit, Withdrawal, Transfer, BankAccount, Referral, ReferralCommission, DailyReturn, MonthlyReturn, Notification, ApplicationSetting, AuditLog };
+const VendorTxn = model('VendorTxn', new Schema({
+  vendor: { ...ref('Vendor'), index: true }, type: { type: String, enum: ['credit', 'debit', 'withdrawal', 'refund'] }, amount: Number, balanceAfter: Number, note: String, createdBy: String,
+}, T));
+const VendorWithdrawal = model('VendorWithdrawal', new Schema({
+  vendor: { ...ref('Vendor'), index: true }, amount: Number, commissionPercent: Number, commission: Number, net: Number,
+  status: { type: String, enum: ['pending', 'approved', 'rejected'], default: 'pending', index: true }, remarks: String, processedAt: Date,
+  bank: { holderName: String, bankName: String, accountEnc: { type: String, select: false }, last4: String, ifsc: String, type: String, passbook: String }, // copy of the bank details at request time
+}, T));
+module.exports = { Counter, VendorTxn, VendorWithdrawal, UploadedFile, Vendor, EarningPlan, PlanCredit, User, PaymentAccount, Banner, Wallet, WalletTransaction, Service, Booking, Deposit, Withdrawal, Transfer, BankAccount, Referral, ReferralCommission, DailyReturn, MonthlyReturn, Notification, ApplicationSetting, AuditLog };
