@@ -142,6 +142,6 @@ const VendorTxn = model('VendorTxn', new Schema({
 const VendorWithdrawal = model('VendorWithdrawal', new Schema({
   vendor: { ...ref('Vendor'), index: true }, amount: Number, commissionPercent: Number, commission: Number, net: Number,
   status: { type: String, enum: ['pending', 'approved', 'rejected'], default: 'pending', index: true }, remarks: String, processedAt: Date,
-  bank: { holderName: String, bankName: String, accountEnc: { type: String, select: false }, last4: String, ifsc: String, type: String, passbook: String }, // copy of the bank details at request time
+  bank: { holderName: String, bankName: String, accountEnc: { type: String, select: false }, last4: String, ifsc: String, type: { type: String }, passbook: String }, // copy of the bank details (a field called `type` must be written { type: { type: String } } or Mongoose reads the whole object as a String) at request time
 }, T));
 module.exports = { Counter, VendorTxn, VendorWithdrawal, UploadedFile, Vendor, EarningPlan, PlanCredit, User, PaymentAccount, Banner, Wallet, WalletTransaction, Service, Booking, Deposit, Withdrawal, Transfer, BankAccount, Referral, ReferralCommission, DailyReturn, MonthlyReturn, Notification, ApplicationSetting, AuditLog };

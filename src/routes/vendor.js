@@ -3,7 +3,7 @@ const bcrypt = require('bcryptjs');
 const { z } = require('zod');
 const { Vendor, UploadedFile, VendorTxn, VendorWithdrawal } = require('../models');
 const { ids, HttpError, asyncH, enc, inr } = require('../utils/helpers');
-const { newVendorId, vdebit } = require('../utils/vendorWallet');
+const { newVendorId, vdebit, vcredit } = require('../utils/vendorWallet');
 const { signVendor, vendorAuth, validate, uploadImage, upload } = require('../middleware');
 const fs = require('fs'); const pathMod = require('path');
 const { notifyAdmin, getSettings } = require('../utils/ledger');
@@ -101,7 +101,9 @@ r.post('/withdraw', validate(z.object({ amount: z.coerce.number().int().min(1) }
   if (amount > (v.balance || 0)) throw new HttpError(400, 'Insufficient wallet balance');
   const pct = commissionOf(v, s); const commission = Math.round((amount * pct) / 100); const net = amount - commission;
   await vdebit(v._id, amount, 'withdrawal', 'Withdrawal request', 'vendor');
-  const w = await VendorWithdrawal.create({ vendor: v._id, amount, commissionPercent: pct, commission, net, bank: { holderName: v.bank.holderName, bankName: v.bank.bankName, accountEnc: v.bank.accountEnc, last4: v.bank.last4, ifsc: v.bank.ifsc, type: v.bank.type, passbook: v.bank.passbook } });
+  let w;
+  try { w = await VendorWithdrawal.create({ vendor: v._id, amount, commissionPercent: pct, commission, net, bank: { holderName: v.bank.holderName, bankName: v.bank.bankName, accountEnc: v.bank.accountEnc, last4: v.bank.last4, ifsc: v.bank.ifsc, type: v.bank.type, passbook: v.bank.passbook } });
+  } catch (e) { await vcredit(v._id, amount, 'refund', 'Withdrawal could not be saved, returned', 'system').catch(() => {}); throw e; }
   await notifyAdmin('Vendor withdrawal request', `${v.companyName} (${v.vendorId}) — ${inr(amount)}`, '/admin/vendor-withdrawals').catch(() => {});
   res.status(201).json({ _id: w._id, amount, commission, net, status: w.status });
 }));
