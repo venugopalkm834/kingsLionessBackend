@@ -1,6 +1,7 @@
 const r = require('express').Router();
 const { z } = require('zod');
 const { Service, Booking, Banner, Deposit, PaymentAccount, Withdrawal, Transfer, BankAccount, Wallet, WalletTransaction, DailyReturn, MonthlyReturn, Vendor, EarningPlan, Referral, ReferralCommission, Notification, User } = require('../models');
+const { vcredit } = require('../utils/vendorWallet');
 const { ids, HttpError, asyncH, withTx, enc, page, inr, fmtDate } = require('../utils/helpers');
 const { auth, validate, idem, upload, uploadAudio } = require('../middleware');
 const { getSettings, credit, debit, notify, notifyAdmin, dailyPercent, planPercent, planDays, baseField, daysIn, lockInfo, calcFees, todayStr } = require('../utils/ledger');
@@ -173,7 +174,11 @@ async function findRecipient(req, by, value) {
   if (!u || String(u._id) === String(req.user._id)) throw new HttpError(404, 'No user found');
   return u;
 }
+// A vendor ID (KLV1001) can be used where a user ID is asked, so a customer can pay a vendor from the normal Transfer funds form.
+const VENDOR_ID = /^KLV\d{3,}$/i;
+const findVendor = async (value) => { const v = await Vendor.findOne({ vendorId: String(value).trim().toUpperCase(), status: 'active' }); if (!v) throw new HttpError(404, 'No vendor found'); return v; };
 r.get('/wallet/lookup', asyncH(async (req, res) => {
+  if (req.query.by !== 'mobile' && VENDOR_ID.test(String(req.query.value || '').trim())) { const v = await findVendor(req.query.value); return res.json({ name: v.companyName, userId: v.vendorId, mobile: '', vendor: true }); }
   const u = await findRecipient(req, req.query.by === 'mobile' ? 'mobile' : 'userId', req.query.value);
   res.json({ name: u.name, userId: u.userId, mobile: u.mobile ? `******${String(u.mobile).slice(-4)}` : '' });
 }));
@@ -182,6 +187,15 @@ r.get('/wallet/lookup', asyncH(async (req, res) => {
 r.post('/wallet/transfers', validate(z.object({ by: z.enum(['userId', 'mobile', 'walletId']).default('userId'), value: z.string().optional(), walletId: z.string().optional(), source: z.enum(['principal', 'earned']).default('earned'), amount: amt, note: z.string().max(200).optional() })), asyncH(async (req, res) => {
   const { amount, note, source } = req.body; const by = req.body.by; const value = req.body.value || req.body.walletId; const key = idem(req);
   if (source !== 'earned') throw new HttpError(400, 'Principal cannot be transferred. Only earned income can be transferred.');
+  if (by !== 'mobile' && VENDOR_ID.test(String(value || '').trim())) {
+    // ---- payment to a vendor: earned income leaves the user's wallet, the vendor wallet is credited at once ----
+    const v = await findVendor(value); const reference = ids.txn('VPY');
+    await withTx((s) => debit(s, { userId: req.user._id, amount, policy: 'earned', type: 'transfer_out', note: `To vendor ${v.vendorId} ${v.companyName}`, relatedId: reference }));
+    try { await vcredit(v._id, amount, 'credit', `Payment from ${req.user.name} (${req.user.userId})${note ? ' - ' + note : ''}`, 'user'); }
+    catch (e) { await credit(null, { userId: req.user._id, amount, bucket: 'earned', type: 'transfer_refund', note: 'Vendor payment failed, refunded', relatedId: reference }).catch(() => {}); throw e; }
+    await Wallet.updateOne({ user: req.user._id }, { $inc: { totalTransfers: amount } }).catch(() => {});
+    return res.status(201).json({ reference, amount, note, status: 'completed', createdAt: new Date(), recipientName: v.companyName, toUserId: v.vendorId, vendor: true });
+  }
   if (key) { const ex = await Transfer.findOne({ from: req.user._id, idemKey: key }); if (ex) return res.json(ex); }
   const to = await findRecipient(req, by, value);
   const t = await withTx(async (s) => {
