@@ -144,4 +144,23 @@ const VendorWithdrawal = model('VendorWithdrawal', new Schema({
   status: { type: String, enum: ['pending', 'approved', 'rejected'], default: 'pending', index: true }, remarks: String, processedAt: Date,
   bank: { holderName: String, bankName: String, accountEnc: { type: String, select: false }, last4: String, ifsc: String, type: { type: String }, passbook: String }, // copy of the bank details (a field called `type` must be written { type: { type: String } } or Mongoose reads the whole object as a String) at request time
 }, T));
-module.exports = { Counter, VendorTxn, VendorWithdrawal, UploadedFile, Vendor, EarningPlan, PlanCredit, User, PaymentAccount, Banner, Wallet, WalletTransaction, Service, Booking, Deposit, Withdrawal, Transfer, BankAccount, Referral, ReferralCommission, DailyReturn, MonthlyReturn, Notification, ApplicationSetting, AuditLog };
+// Partners: businesses/service providers that register, get approved by the admin, then list their own businesses.
+const Partner = model('Partner', new Schema({
+  partnerId: { type: String, unique: true }, name: { type: String, required: true }, businessName: { type: String, default: '' },
+  mobile: { type: String, required: true, unique: true }, email: { type: String, default: '' }, passwordHash: { type: String, select: false },
+  address: String, city: String, pincode: { type: String, index: true },
+  status: { type: String, enum: ['pending', 'active', 'blocked'], default: 'pending', index: true },
+  rejectedReason: { type: String, default: '' },
+}, T));
+const PartnerBusiness = model('PartnerBusiness', new Schema({
+  businessId: { type: String, unique: true }, partner: { type: Schema.Types.ObjectId, ref: 'Partner', required: true, index: true },
+  name: { type: String, required: true }, kind: { type: String, enum: ['enterprise', 'service'], default: 'service' },
+  category: { type: String, required: true, index: true }, description: { type: String, default: '' }, offerings: [String],
+  address: String, city: String, pincode: { type: String, index: true },
+  contactMobile: String, whatsapp: String, email: String, website: String, hours: String, priceInfo: String, establishedYear: Number, teamSize: Number,
+  images: [String],
+  status: { type: String, enum: ['active', 'inactive'], default: 'active', index: true }, // the partner can switch a listing off
+  hidden: { type: Boolean, default: false },                                              // the admin can hide a listing
+  hiddenReason: { type: String, default: '' },
+}, T));
+module.exports = { Partner, PartnerBusiness, Counter, VendorTxn, VendorWithdrawal, UploadedFile, Vendor, EarningPlan, PlanCredit, User, PaymentAccount, Banner, Wallet, WalletTransaction, Service, Booking, Deposit, Withdrawal, Transfer, BankAccount, Referral, ReferralCommission, DailyReturn, MonthlyReturn, Notification, ApplicationSetting, AuditLog };

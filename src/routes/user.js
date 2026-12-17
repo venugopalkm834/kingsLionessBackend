@@ -43,6 +43,21 @@ r.get('/vendors', asyncH(async (req, res) => {
     location: v.location?.lat != null ? { lat: v.location.lat, lng: v.location.lng } : null, menu: (v.menu || []).map((m) => ({ name: m.name, price: m.price, note: m.note })) })));
 }));
 
+// Public list of partner businesses (only approved partners, and only listings that are switched on and not hidden).
+r.get('/partner-businesses', asyncH(async (req, res) => {
+  const { Partner, PartnerBusiness } = require('../models');
+  const ok = (await Partner.find({ status: 'active' }).select('_id')).map((x) => x._id);
+  const q = { partner: { $in: ok }, status: 'active', hidden: { $ne: true } };
+  const cat = String(req.query.category || '').trim().slice(0, 60); if (cat) q.category = cat;
+  const pinq = String(req.query.pincode || '').replace(/\D/g, '').slice(0, 6); if (pinq) q.pincode = new RegExp('^' + pinq);
+  const text = String(req.query.q || '').trim().slice(0, 80);
+  if (text) { const rx = new RegExp(rxEsc(text), 'i'); q.$or = ['name', 'category', 'description', 'address', 'city', 'pincode', 'offerings'].map((f) => ({ [f]: rx })); }
+  const items = await PartnerBusiness.find(q).populate('partner', 'partnerId name businessName').sort({ name: 1 }).limit(200);
+  const cats = await PartnerBusiness.distinct('category', { partner: { $in: ok }, status: 'active', hidden: { $ne: true } });
+  res.json({ categories: cats.sort(), items: items.map((b) => ({ id: b._id, businessId: b.businessId, name: b.name, kind: b.kind, category: b.category, description: b.description, offerings: b.offerings || [], address: b.address, city: b.city, pincode: b.pincode,
+    contactMobile: b.contactMobile, whatsapp: b.whatsapp, email: b.email, website: b.website, hours: b.hours, priceInfo: b.priceInfo, establishedYear: b.establishedYear, teamSize: b.teamSize, images: b.images || [], owner: b.partner?.businessName || b.partner?.name || '' })) });
+}));
+
 r.use(auth);
 
 // ---------------- bookings (multipart: optional voice note in field "audio") ----------------

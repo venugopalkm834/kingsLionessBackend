@@ -69,6 +69,7 @@ app.use('/api/auth', rateLimit({
 }), require('./routes/auth'));
 
 app.use('/api/vendor', rateLimit({ windowMs: 15 * 60 * 1000, limit: 100 }), require('./routes/vendor'));
+app.use('/api/partner', rateLimit({ windowMs: 15 * 60 * 1000, limit: 150 }), require('./routes/partner'));
 app.use('/api/admin', require('./routes/admin'));
 
 app.use('/api', rateLimit({

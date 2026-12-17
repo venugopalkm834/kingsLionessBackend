@@ -46,6 +46,47 @@ r.delete('/vendors/:id', asyncH(async (req, res) => {
   const v = await M.Vendor.findByIdAndDelete(req.params.id); if (!v) throw new HttpError(404, 'Vendor not found');
   await audit(req.user._id, 'vendor.delete', v.vendorId, null, { company: v.companyName }, req.ip); res.json({ ok: true });
 }));
+// ---- Partners: approve or block, see every partner's businesses and totals ----
+const PARTNER_SEARCH = ['partnerId', 'name', 'businessName', 'mobile', 'email', 'address', 'city', 'pincode'];
+r.get('/partners', asyncH(async (req, res) => {
+  const o = await list(M.Partner, req, { search: PARTNER_SEARCH });
+  const ids = o.items.map((p) => p._id);
+  const rows = await M.PartnerBusiness.find({ partner: { $in: ids } }).select('partner category kind status hidden images name');
+  const by = {}; rows.forEach((b) => { const k = String(b.partner); (by[k] = by[k] || []).push(b); });
+  o.items = o.items.map((p) => {
+    const bs = by[String(p._id)] || []; const cats = {}; bs.forEach((b) => { cats[b.category] = (cats[b.category] || 0) + 1; });
+    return { ...p.toObject(), totals: { businesses: bs.length, active: bs.filter((b) => b.status === 'active' && !b.hidden).length, inactive: bs.filter((b) => b.status === 'inactive').length, hidden: bs.filter((b) => b.hidden).length,
+      enterprises: bs.filter((b) => b.kind === 'enterprise').length, services: bs.filter((b) => b.kind === 'service').length, photos: bs.reduce((n, b) => n + (b.images || []).length, 0), categories: Object.entries(cats).map(([name, count]) => ({ name, count })) } };
+  });
+  // platform-wide numbers for the cards at the top (all partners, not just this page)
+  const [st, cat, bt] = await Promise.all([M.Partner.aggregate([{ $group: { _id: '$status', n: { $sum: 1 } } }]), M.PartnerBusiness.aggregate([{ $group: { _id: '$category', n: { $sum: 1 } } }, { $sort: { n: -1 } }]),
+    M.PartnerBusiness.aggregate([{ $group: { _id: null, total: { $sum: 1 }, active: { $sum: { $cond: [{ $and: [{ $eq: ['$status', 'active'] }, { $ne: ['$hidden', true] }] }, 1, 0] } } } }])]);
+  const c = Object.fromEntries(st.map((x) => [x._id, x.n]));
+  o.summary = { partners: (c.pending || 0) + (c.active || 0) + (c.blocked || 0), pending: c.pending || 0, approved: c.active || 0, blocked: c.blocked || 0, businesses: bt[0]?.total || 0, activeBusinesses: bt[0]?.active || 0, categories: cat.map((x) => ({ name: x._id, count: x.n })) };
+  res.json(o);
+}));
+r.get('/partners/:id', asyncH(async (req, res) => {
+  const p = await M.Partner.findById(req.params.id); if (!p) throw new HttpError(404, 'Partner not found');
+  const { summaryOf, biz } = require('./partner');
+  const bs = await M.PartnerBusiness.find({ partner: p._id }).sort({ createdAt: -1 });
+  res.json({ partner: p, summary: await summaryOf(p._id), businesses: bs.map(biz) });
+}));
+r.patch('/partners/:id', validate(z.object({ status: z.enum(['pending', 'active', 'blocked']), reason: z.string().trim().max(300).optional().default('') })), asyncH(async (req, res) => {
+  const p = await M.Partner.findByIdAndUpdate(req.params.id, { status: req.body.status, rejectedReason: req.body.status === 'blocked' ? req.body.reason : '' }, { new: true }); if (!p) throw new HttpError(404, 'Partner not found');
+  await audit(req.user._id, 'partner.' + req.body.status, p.partnerId, req.body.reason || null, { name: p.businessName || p.name }, req.ip); res.json(p);
+}));
+r.delete('/partners/:id', asyncH(async (req, res) => {
+  const p = await M.Partner.findByIdAndDelete(req.params.id); if (!p) throw new HttpError(404, 'Partner not found');
+  const bs = await M.PartnerBusiness.find({ partner: p._id }); await M.PartnerBusiness.deleteMany({ partner: p._id });
+  const fs = require('fs'); const pm = require('path'); const dir = process.env.UPLOAD_DIR || pm.join(__dirname, '../../uploads');
+  bs.forEach((b) => (b.images || []).forEach((i) => { const n = pm.basename(i); M.UploadedFile.deleteOne({ name: n }).catch(() => {}); fs.unlink(pm.join(dir, n), () => {}); }));
+  await audit(req.user._id, 'partner.delete', p.partnerId, null, { name: p.businessName || p.name, businesses: bs.length }, req.ip); res.json({ ok: true });
+}));
+// The admin can hide one business listing from customers (and show it again).
+r.patch('/partner-businesses/:id', validate(z.object({ hidden: z.boolean(), reason: z.string().trim().max(300).optional().default('') })), asyncH(async (req, res) => {
+  const b = await M.PartnerBusiness.findByIdAndUpdate(req.params.id, { hidden: req.body.hidden, hiddenReason: req.body.hidden ? req.body.reason : '' }, { new: true }); if (!b) throw new HttpError(404, 'Business not found');
+  await audit(req.user._id, req.body.hidden ? 'partner_business.hide' : 'partner_business.show', b.businessId, req.body.reason || null, { name: b.name }, req.ip); res.json({ ok: true, hidden: b.hidden });
+}));
 // ---- Notification sound (applies to every user and admin) ----
 const multer = require('multer');
 const soundUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 600 * 1024 } });
