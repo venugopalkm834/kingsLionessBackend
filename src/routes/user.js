@@ -2,6 +2,9 @@ const r = require('express').Router();
 const { z } = require('zod');
 const { Service, Booking, Banner, Deposit, PaymentAccount, Withdrawal, Transfer, BankAccount, Wallet, WalletTransaction, DailyReturn, MonthlyReturn, Vendor, EarningPlan, Referral, ReferralCommission, Notification, User } = require('../models');
 const { vcredit } = require('../utils/vendorWallet');
+const { Partner, PartnerBusiness, PartnerProduct, PartnerOrder } = require('../models');
+const { newOrderId } = require('../utils/partners');
+const { payPartner, refundBooking, reserveStock, restoreStock, cancelOrder, orderRef } = require('../utils/partnerPay');
 const { ids, HttpError, asyncH, withTx, enc, page, inr, fmtDate } = require('../utils/helpers');
 const { auth, validate, idem, upload, uploadAudio } = require('../middleware');
 const { getSettings, credit, debit, notify, notifyAdmin, dailyPercent, planPercent, planDays, baseField, daysIn, lockInfo, calcFees, todayStr } = require('../utils/ledger');
@@ -55,7 +58,15 @@ r.get('/partner-businesses', asyncH(async (req, res) => {
   const items = await PartnerBusiness.find(q).populate('partner', 'partnerId name businessName').sort({ name: 1 }).limit(200);
   const cats = await PartnerBusiness.distinct('category', { partner: { $in: ok }, status: 'active', hidden: { $ne: true } });
   res.json({ categories: cats.sort(), items: items.map((b) => ({ id: b._id, businessId: b.businessId, name: b.name, kind: b.kind, category: b.category, description: b.description, offerings: b.offerings || [], address: b.address, city: b.city, pincode: b.pincode,
-    contactMobile: b.contactMobile, whatsapp: b.whatsapp, email: b.email, website: b.website, hours: b.hours, priceInfo: b.priceInfo, establishedYear: b.establishedYear, teamSize: b.teamSize, images: b.images || [], owner: b.partner?.businessName || b.partner?.name || '' })) });
+    contactMobile: b.contactMobile, whatsapp: b.whatsapp, email: b.email, website: b.website, hours: b.hours, priceInfo: b.priceInfo, establishedYear: b.establishedYear, teamSize: b.teamSize, location: b.location?.lat != null ? { lat: b.location.lat, lng: b.location.lng } : null, images: b.images || [], owner: b.partner?.businessName || b.partner?.name || '' })) });
+}));
+
+// Products a partner sells (the Sales button). Shown for one business: products of that business plus those the partner offers in all of their businesses.
+r.get('/partner-businesses/:id/products', asyncH(async (req, res) => {
+  const biz = await PartnerBusiness.findOne({ _id: req.params.id, status: 'active', hidden: { $ne: true } }); if (!biz) throw new HttpError(404, 'This business is not available');
+  if (!(await Partner.exists({ _id: biz.partner, status: 'active' }))) throw new HttpError(404, 'This business is not available');
+  const items = await PartnerProduct.find({ partner: biz.partner, status: 'active', $or: [{ business: biz._id }, { business: null }, { business: { $exists: false } }] }).sort({ name: 1 }).limit(300);
+  res.json(items.map((p) => ({ id: p._id, productId: p.productId, name: p.name, description: p.description, category: p.category, unit: p.unit, price: p.price, mrp: p.mrp || 0, images: p.images || [], inStock: !p.trackStock || p.stock > 0, stock: p.trackStock ? p.stock : null })));
 }));
 
 r.use(auth);
@@ -82,10 +93,71 @@ r.get('/bookings', asyncH(async (req, res) => {
   const [items, total] = await Promise.all([Booking.find(q).sort({ createdAt: -1 }).skip(skip).limit(l), Booking.countDocuments(q)]);
   res.json({ items, total, page: p, limit: l });
 }));
+
+// ---- Pay a partner straight from the wallet (earned income only). Optionally for one of your bookings with that partner. ----
+r.post('/partner-businesses/:id/pay', validate(z.object({ amount: z.coerce.number().int().min(1), note: z.string().trim().max(200).optional().default(''), bookingId: z.string().trim().max(60).optional().default('') })), asyncH(async (req, res) => {
+  const biz = await PartnerBusiness.findById(req.params.id); const partner = biz && await Partner.findOne({ _id: biz.partner, status: 'active' }); if (!partner) throw new HttpError(404, 'This partner is not available');
+  const { amount, note, bookingId } = req.body; let bk = null;
+  if (bookingId) { bk = await Booking.findOne({ bookingId, user: req.user._id, partner: partner._id }); if (!bk) throw new HttpError(404, 'That booking was not found with this partner'); if (['cancelled', 'completed'].includes(bk.status)) throw new HttpError(400, 'You can only pay for a booking that is still open'); }
+  const reference = ids.txn('PPY'); const label = partner.businessName || partner.name;
+  await payPartner(req.user, partner, amount, `To partner ${partner.partnerId} ${label}${bk ? ' (booking ' + bk.bookingId + ')' : ''}`, `Payment from ${req.user.name} (${req.user.userId})${bk ? ' for booking ' + bk.bookingId : ''}${note ? ' - ' + note : ''}`, reference);
+  if (bk) { bk.paidAmount = (bk.paidAmount || 0) + amount; bk.timeline.push({ status: bk.status, note: `Paid ${inr(amount)} from wallet` }); await bk.save(); }
+  await notifyAdmin('Partner payment', `${req.user.name} paid ${inr(amount)} to ${label} (${partner.partnerId})`, '/admin/partners').catch(() => {});
+  res.status(201).json({ reference, amount, partner: label, partnerId: partner.partnerId, bookingId: bk ? bk.bookingId : '' });
+}));
+
+// ---- Order products: pay from the wallet at checkout, the money goes straight into the partner wallet ----
+const orderSchema = z.object({ items: z.array(z.object({ productId: z.string().min(1), qty: z.coerce.number().int().min(1).max(100) })).min(1).max(30),
+  mobile: z.string().regex(/^[6-9]\d{9}$/, 'Enter a valid 10-digit mobile'), address: z.string().trim().min(5).max(400), note: z.string().trim().max(300).optional().default('') });
+r.post('/partner-businesses/:id/order', validate(orderSchema), asyncH(async (req, res) => {
+  const biz = await PartnerBusiness.findOne({ _id: req.params.id, status: 'active', hidden: { $ne: true } }); const partner = biz && await Partner.findOne({ _id: biz.partner, status: 'active' }); if (!partner) throw new HttpError(404, 'This business is not available');
+  const want = new Map(); req.body.items.forEach((i) => want.set(i.productId, (want.get(i.productId) || 0) + i.qty));
+  const prods = await PartnerProduct.find({ _id: { $in: [...want.keys()] }, partner: partner._id, status: 'active', $or: [{ business: biz._id }, { business: null }, { business: { $exists: false } }] });
+  if (prods.length !== want.size) throw new HttpError(400, 'Some products are no longer available. Please refresh and try again.');
+  const lines = prods.map((p) => ({ product: p._id, name: p.name, unit: p.unit, price: p.price, qty: want.get(String(p._id)), image: (p.images || [])[0], track: !!p.trackStock }));
+  if (lines.some((l) => l.qty > 100)) throw new HttpError(400, 'Too many of one product');
+  const total = lines.reduce((n, l) => n + l.price * l.qty, 0); if (!(total >= 1)) throw new HttpError(400, 'Invalid order total');
+  const label = partner.businessName || partner.name; const orderId = await newOrderId(); const reference = orderRef();
+  await reserveStock(lines);
+  try { await payPartner(req.user, partner, total, `Order ${orderId} from ${label}`, `Order ${orderId} paid by ${req.user.name} (${req.user.userId})`, orderId); }
+  catch (e) { await restoreStock(lines); throw e; }
+  let o;
+  try {
+    o = await PartnerOrder.create({ orderId, user: req.user._id, partner: partner._id, business: biz._id, businessName: biz.name, partnerName: label, customerName: req.user.name, mobile: req.body.mobile, address: req.body.address, note: req.body.note,
+      items: lines.map(({ track, ...l }) => l), total, timeline: [{ status: 'new', note: 'Order placed and paid from wallet' }] });
+  } catch (e) { // could not save the order: give everything back
+    await restoreStock(lines); const { refundToUser } = require('../utils/partnerPay'); await refundToUser(req.user._id, partner._id, total, `Order ${orderId} could not be saved, refunded`, orderId).catch(() => {}); throw e; }
+  await notifyAdmin('New partner order ' + orderId, `${req.user.name} ordered from ${label}: ${inr(total)}`, '/admin/partners').catch(() => {});
+  res.status(201).json({ id: o._id, orderId, total, status: o.status });
+}));
+r.get('/my-orders', asyncH(async (req, res) => res.json(await PartnerOrder.find({ user: req.user._id }).sort({ createdAt: -1 }).limit(100))));
+r.post('/my-orders/:id/cancel', asyncH(async (req, res) => {
+  const o = await PartnerOrder.findOne({ _id: req.params.id, user: req.user._id }); if (!o) throw new HttpError(404, 'Order not found');
+  if (o.status !== 'new') throw new HttpError(400, 'Only an order the partner has not accepted yet can be cancelled. Please contact the partner.');
+  await cancelOrder(o, 'Cancelled by customer', 'customer'); res.json(o);
+}));
+
+// Book a partner's business. The booking goes to that partner (they confirm, work on it and complete it); the admin team is told too and can still see it.
+const partnerBookSchema = z.object({
+  mobile: z.string().regex(/^[6-9]\d{9}$/, 'Enter a valid 10-digit mobile'), address: z.string().min(5).max(400), quantity: z.coerce.number().int().min(1).max(1000).default(1),
+  preferredDate: z.coerce.date().refine((d) => d >= new Date(Date.now() - 864e5), 'Date cannot be in the past'), description: z.string().max(1000).optional(), additional: z.string().max(1000).optional(),
+});
+r.post('/partner-businesses/:id/book', validate(partnerBookSchema), asyncH(async (req, res) => {
+  const { Partner, PartnerBusiness } = require('../models');
+  const biz = await PartnerBusiness.findOne({ _id: req.params.id, status: 'active', hidden: { $ne: true } }); if (!biz) throw new HttpError(404, 'This service is not available right now');
+  const partner = await Partner.findOne({ _id: biz.partner, status: 'active' }); if (!partner) throw new HttpError(404, 'This service is not available right now');
+  const b = req.body; const u = req.user;
+  const bk = await Booking.create({ bookingId: ids.booking(), user: u._id, category: biz.category, serviceName: biz.name, customerName: u.name, username: u.username, userCode: u.userId, mobile: b.mobile, description: b.description,
+    quantity: b.quantity, address: b.address, preferredDate: b.preferredDate, additional: b.additional, partner: partner._id, partnerBusiness: biz._id, partnerName: partner.businessName || partner.name, businessName: biz.name,
+    timeline: [{ status: 'pending', note: 'Booking sent to ' + (partner.businessName || partner.name) }] });
+  await notifyAdmin('New partner booking ' + bk.bookingId, `${u.name} booked "${biz.name}" with ${partner.businessName || partner.name}`, '/admin/bookings');
+  res.status(201).json(bk);
+}));
 r.post('/bookings/:id/cancel', asyncH(async (req, res) => {
   const b = await Booking.findOne({ _id: req.params.id, user: req.user._id });
   if (!b) throw new HttpError(404, 'Booking not found'); if (b.status !== 'pending') throw new HttpError(400, 'Only pending bookings can be cancelled');
-  b.status = 'cancelled'; b.timeline.push({ status: 'cancelled', note: 'Cancelled by customer' }); await b.save(); res.json(b);
+  const back = await refundBooking(b, `Refund for cancelled booking ${b.bookingId}`);
+  b.status = 'cancelled'; b.timeline.push({ status: 'cancelled', note: 'Cancelled by customer' + (back ? `. ${inr(back)} returned to your wallet` : '') }); await b.save(); res.json(b);
 }));
 
 // ---------------- wallet ----------------
@@ -191,8 +263,11 @@ async function findRecipient(req, by, value) {
 }
 // A vendor ID (KLV1001) can be used where a user ID is asked, so a customer can pay a vendor from the normal Transfer funds form.
 const VENDOR_ID = /^KLV\d{3,}$/i;
+const PARTNER_ID = /^KLP\d{3,}$/i; // a partner ID (KLP1001) works the same way and pays the partner wallet
+const findPartner = async (value) => { const p = await Partner.findOne({ partnerId: String(value).trim().toUpperCase(), status: 'active' }); if (!p) throw new HttpError(404, 'No partner found'); return p; };
 const findVendor = async (value) => { const v = await Vendor.findOne({ vendorId: String(value).trim().toUpperCase(), status: 'active' }); if (!v) throw new HttpError(404, 'No vendor found'); return v; };
 r.get('/wallet/lookup', asyncH(async (req, res) => {
+  if (req.query.by !== 'mobile' && PARTNER_ID.test(String(req.query.value || '').trim())) { const p = await findPartner(req.query.value); return res.json({ name: p.businessName || p.name, userId: p.partnerId, mobile: '', vendor: true }); }
   if (req.query.by !== 'mobile' && VENDOR_ID.test(String(req.query.value || '').trim())) { const v = await findVendor(req.query.value); return res.json({ name: v.companyName, userId: v.vendorId, mobile: '', vendor: true }); }
   const u = await findRecipient(req, req.query.by === 'mobile' ? 'mobile' : 'userId', req.query.value);
   res.json({ name: u.name, userId: u.userId, mobile: u.mobile ? `******${String(u.mobile).slice(-4)}` : '' });
@@ -202,6 +277,11 @@ r.get('/wallet/lookup', asyncH(async (req, res) => {
 r.post('/wallet/transfers', validate(z.object({ by: z.enum(['userId', 'mobile', 'walletId']).default('userId'), value: z.string().optional(), walletId: z.string().optional(), source: z.enum(['principal', 'earned']).default('earned'), amount: amt, note: z.string().max(200).optional() })), asyncH(async (req, res) => {
   const { amount, note, source } = req.body; const by = req.body.by; const value = req.body.value || req.body.walletId; const key = idem(req);
   if (source !== 'earned') throw new HttpError(400, 'Principal cannot be transferred. Only earned income can be transferred.');
+  if (by !== 'mobile' && PARTNER_ID.test(String(value || '').trim())) {
+    const p = await findPartner(value); const reference = ids.txn('PPY'); const label = p.businessName || p.name;
+    await payPartner(req.user, p, amount, `To partner ${p.partnerId} ${label}`, `Payment from ${req.user.name} (${req.user.userId})${note ? ' - ' + note : ''}`, reference);
+    return res.status(201).json({ reference, amount, note, status: 'completed', createdAt: new Date(), recipientName: label, toUserId: p.partnerId, vendor: true });
+  }
   if (by !== 'mobile' && VENDOR_ID.test(String(value || '').trim())) {
     // ---- payment to a vendor: earned income leaves the user's wallet, the vendor wallet is credited at once ----
     const v = await findVendor(value); const reference = ids.txn('VPY');

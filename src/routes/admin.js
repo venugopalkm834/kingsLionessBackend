@@ -5,6 +5,8 @@ const { HttpError, asyncH, withTx, page, dec, inr } = require('../utils/helpers'
 const { auth, role, validate, upload } = require('../middleware');
 const { getSettings, credit, debit, notify, audit, dailyPercent, lockInfo, lockDate } = require('../utils/ledger');
 const { vcredit, vdebit } = require('../utils/vendorWallet');
+const { pcredit, pdebit } = require('../utils/partnerWallet');
+const { refundBooking, cancelOrder } = require('../utils/partnerPay');
 const { runDailyReturns, runMonthEnd, openPlan } = require('../utils/returns');
 const { approveCommission, addCommission, depositCommission } = require('../utils/referral');
 r.use(auth, role('admin'));
@@ -53,27 +55,71 @@ r.get('/partners', asyncH(async (req, res) => {
   const ids = o.items.map((p) => p._id);
   const rows = await M.PartnerBusiness.find({ partner: { $in: ids } }).select('partner category kind status hidden images name');
   const by = {}; rows.forEach((b) => { const k = String(b.partner); (by[k] = by[k] || []).push(b); });
+  const bkRows = await M.Booking.aggregate([{ $match: { partner: { $in: ids } } }, { $group: { _id: { p: '$partner', s: '$status' }, n: { $sum: 1 }, amount: { $sum: '$amount' } } }]);
+  const bkBy = {}; bkRows.forEach((x) => { const k = String(x._id.p); const t = (bkBy[k] = bkBy[k] || { total: 0, pending: 0, confirmed: 0, inProgress: 0, completed: 0, cancelled: 0, value: 0 }); t.total += x.n; if (x._id.s === 'in_progress') t.inProgress += x.n; else t[x._id.s] = (t[x._id.s] || 0) + x.n; if (x._id.s === 'completed') t.value += x.amount; });
+  const ordRows = await M.PartnerOrder.aggregate([{ $match: { partner: { $in: ids } } }, { $group: { _id: { p: '$partner', s: '$status' }, n: { $sum: 1 }, amount: { $sum: '$total' } } }]);
+  const ordBy = {}; ordRows.forEach((x) => { const k = String(x._id.p); const t = (ordBy[k] = ordBy[k] || { total: 0, new: 0, delivered: 0, cancelled: 0, value: 0 }); t.total += x.n; if (x._id.s === 'new') t.new += x.n; if (x._id.s === 'delivered') t.delivered += x.n; if (x._id.s === 'cancelled') t.cancelled += x.n; else t.value += x.amount; });
+  const prodRows = await M.PartnerProduct.aggregate([{ $match: { partner: { $in: ids } } }, { $group: { _id: '$partner', n: { $sum: 1 } } }]); const prodBy = {}; prodRows.forEach((x) => { prodBy[String(x._id)] = x.n; });
   o.items = o.items.map((p) => {
     const bs = by[String(p._id)] || []; const cats = {}; bs.forEach((b) => { cats[b.category] = (cats[b.category] || 0) + 1; });
     return { ...p.toObject(), totals: { businesses: bs.length, active: bs.filter((b) => b.status === 'active' && !b.hidden).length, inactive: bs.filter((b) => b.status === 'inactive').length, hidden: bs.filter((b) => b.hidden).length,
-      enterprises: bs.filter((b) => b.kind === 'enterprise').length, services: bs.filter((b) => b.kind === 'service').length, photos: bs.reduce((n, b) => n + (b.images || []).length, 0), categories: Object.entries(cats).map(([name, count]) => ({ name, count })) } };
+      enterprises: bs.filter((b) => b.kind === 'enterprise').length, services: bs.filter((b) => b.kind === 'service').length, photos: bs.reduce((n, b) => n + (b.images || []).length, 0), categories: Object.entries(cats).map(([name, count]) => ({ name, count })),
+      bookings: bkBy[String(p._id)] || { total: 0, pending: 0, confirmed: 0, inProgress: 0, completed: 0, cancelled: 0, value: 0 },
+      orders: ordBy[String(p._id)] || { total: 0, new: 0, delivered: 0, cancelled: 0, value: 0 }, products: prodBy[String(p._id)] || 0,
+      wallet: { balance: p.balance || 0, totalReceived: p.totalReceived || 0, totalWithdrawn: p.totalWithdrawn || 0 } } };
   });
   // platform-wide numbers for the cards at the top (all partners, not just this page)
   const [st, cat, bt] = await Promise.all([M.Partner.aggregate([{ $group: { _id: '$status', n: { $sum: 1 } } }]), M.PartnerBusiness.aggregate([{ $group: { _id: '$category', n: { $sum: 1 } } }, { $sort: { n: -1 } }]),
     M.PartnerBusiness.aggregate([{ $group: { _id: null, total: { $sum: 1 }, active: { $sum: { $cond: [{ $and: [{ $eq: ['$status', 'active'] }, { $ne: ['$hidden', true] }] }, 1, 0] } } } }])]);
   const c = Object.fromEntries(st.map((x) => [x._id, x.n]));
-  o.summary = { partners: (c.pending || 0) + (c.active || 0) + (c.blocked || 0), pending: c.pending || 0, approved: c.active || 0, blocked: c.blocked || 0, businesses: bt[0]?.total || 0, activeBusinesses: bt[0]?.active || 0, categories: cat.map((x) => ({ name: x._id, count: x.n })) };
+  const pb = await M.Booking.aggregate([{ $match: { partner: { $ne: null } } }, { $group: { _id: null, total: { $sum: 1 }, completed: { $sum: { $cond: [{ $eq: ['$status', 'completed'] }, 1, 0] } }, value: { $sum: { $cond: [{ $eq: ['$status', 'completed'] }, '$amount', 0] } } } }]);
+  const po = await M.PartnerOrder.aggregate([{ $match: { status: { $ne: 'cancelled' } } }, { $group: { _id: null, n: { $sum: 1 }, v: { $sum: '$total' } } }]); const wd = await M.PartnerWithdrawal.countDocuments({ status: 'pending' });
+  o.summary = { orders: po[0]?.n || 0, orderValue: po[0]?.v || 0, pendingWithdrawals: wd, bookings: pb[0]?.total || 0, completedBookings: pb[0]?.completed || 0, bookingValue: pb[0]?.value || 0, partners: (c.pending || 0) + (c.active || 0) + (c.blocked || 0), pending: c.pending || 0, approved: c.active || 0, blocked: c.blocked || 0, businesses: bt[0]?.total || 0, activeBusinesses: bt[0]?.active || 0, categories: cat.map((x) => ({ name: x._id, count: x.n })) };
   res.json(o);
 }));
 r.get('/partners/:id', asyncH(async (req, res) => {
   const p = await M.Partner.findById(req.params.id); if (!p) throw new HttpError(404, 'Partner not found');
   const { summaryOf, biz } = require('./partner');
   const bs = await M.PartnerBusiness.find({ partner: p._id }).sort({ createdAt: -1 });
-  res.json({ partner: p, summary: await summaryOf(p._id), businesses: bs.map(biz) });
+  const bookings = await M.Booking.find({ partner: p._id }).sort({ createdAt: -1 }).limit(100);
+  const orders = await M.PartnerOrder.find({ partner: p._id }).sort({ createdAt: -1 }).limit(100); const txns = await M.PartnerTxn.find({ partner: p._id }).sort({ createdAt: -1 }).limit(60);
+  res.json({ orders: orders.map((x) => ({ id: x._id, orderId: x.orderId, customerName: x.customerName, mobile: x.mobile, total: x.total, status: x.status, items: x.items.map((i) => `${i.name} × ${i.qty}`).join(', '), createdAt: x.createdAt })), transactions: txns.map((t) => ({ _id: t._id, type: t.type, amount: t.amount, balanceAfter: t.balanceAfter, note: t.note, createdAt: t.createdAt })), partner: p, summary: await summaryOf(p._id), businesses: bs.map(biz), bookings: bookings.map((b) => ({ id: b._id, bookingId: b.bookingId, businessName: b.businessName || b.serviceName, customerName: b.customerName, mobile: b.mobile, status: b.status, amount: b.amount || 0, preferredDate: b.preferredDate, createdAt: b.createdAt })) });
 }));
-r.patch('/partners/:id', validate(z.object({ status: z.enum(['pending', 'active', 'blocked']), reason: z.string().trim().max(300).optional().default('') })), asyncH(async (req, res) => {
-  const p = await M.Partner.findByIdAndUpdate(req.params.id, { status: req.body.status, rejectedReason: req.body.status === 'blocked' ? req.body.reason : '' }, { new: true }); if (!p) throw new HttpError(404, 'Partner not found');
-  await audit(req.user._id, 'partner.' + req.body.status, p.partnerId, req.body.reason || null, { name: p.businessName || p.name }, req.ip); res.json(p);
+r.patch('/partners/:id', validate(z.object({ status: z.enum(['pending', 'active', 'blocked']).optional(), reason: z.string().trim().max(300).optional().default(''), commissionPercent: z.number().min(0).max(100).nullable().optional() })), asyncH(async (req, res) => {
+  const set = {}; if (req.body.status) { set.status = req.body.status; set.rejectedReason = req.body.status === 'blocked' ? req.body.reason : ''; } if (req.body.commissionPercent !== undefined) set.commissionPercent = req.body.commissionPercent;
+  if (!Object.keys(set).length) throw new HttpError(400, 'Nothing to change');
+  const p = await M.Partner.findByIdAndUpdate(req.params.id, set, { new: true }); if (!p) throw new HttpError(404, 'Partner not found');
+  await audit(req.user._id, req.body.status ? 'partner.' + req.body.status : 'partner.commission', p.partnerId, req.body.reason || null, { name: p.businessName || p.name, ...set }, req.ip); res.json(p);
+}));
+// Credit or take back money in a partner wallet (every change is in the partner's statement and the audit log).
+r.post('/partners/:id/wallet', validate(z.object({ direction: z.enum(['credit', 'debit']), amount: z.coerce.number().int().min(1), reason: z.string().min(3).max(300) })), asyncH(async (req, res) => {
+  const { direction, amount, reason } = req.body; const p = await M.Partner.findById(req.params.id); if (!p) throw new HttpError(404, 'Partner not found');
+  const out = direction === 'credit' ? await pcredit(p._id, amount, 'credit', reason, 'admin') : await pdebit(p._id, amount, 'debit', reason, 'admin');
+  await audit(req.user._id, 'partner.wallet_' + direction, p.partnerId, reason, { amount }, req.ip); res.json({ balance: out.balance });
+}));
+// ---- Partner withdrawals: approve after paying, or reject (the money goes back to the partner wallet) ----
+r.get('/partner-withdrawals', asyncH(async (req, res) => {
+  const o = await list(M.PartnerWithdrawal, req, { populate: { path: 'partner', select: 'partnerId businessName name mobile' } });
+  o.items = o.items.map((w) => ({ _id: w._id, partner: w.partner, amount: w.amount, commissionPercent: w.commissionPercent, commission: w.commission, net: w.net, status: w.status, remarks: w.remarks,
+    bank: w.bank?.last4 ? { holderName: w.bank.holderName, bankName: w.bank.bankName, masked: '•••• ' + w.bank.last4, ifsc: w.bank.ifsc, type: w.bank.type, passbook: w.bank.passbook || '' } : null, createdAt: w.createdAt, processedAt: w.processedAt })); res.json(o);
+}));
+r.patch('/partner-withdrawals/:id', validate(z.object({ status: z.enum(['approved', 'rejected']), remarks: z.string().max(300).optional() })), asyncH(async (req, res) => {
+  const { status, remarks } = req.body; if (status === 'rejected' && !remarks?.trim()) throw new HttpError(400, 'Write the reason for rejecting');
+  const w = await M.PartnerWithdrawal.findOneAndUpdate({ _id: req.params.id, status: 'pending' }, { status, remarks, processedAt: new Date() }, { new: true });
+  if (!w) throw new HttpError(409, 'This request was already decided');
+  if (status === 'approved') await M.Partner.updateOne({ _id: w.partner }, { $inc: { totalWithdrawn: w.net } });
+  else await pcredit(w.partner, w.amount, 'refund', 'Withdrawal rejected: ' + remarks, 'admin');
+  await audit(req.user._id, 'partner_withdrawal.' + status, String(w._id), remarks, { amount: w.amount, net: w.net }, req.ip); res.json({ ok: true });
+}));
+r.get('/partner-withdrawals/:id/reveal', asyncH(async (req, res) => {
+  const w = await M.PartnerWithdrawal.findById(req.params.id).select('+bank.accountEnc').populate('partner', 'businessName name partnerId'); if (!w) throw new HttpError(404, 'Request not found');
+  await audit(req.user._id, 'partner_bank.reveal', String(w._id), null, { partner: w.partner?.partnerId }, req.ip);
+  res.json({ holderName: w.bank.holderName, bankName: w.bank.bankName, accountNumber: dec(w.bank.accountEnc), ifsc: w.bank.ifsc, type: w.bank.type, owner: w.partner?.businessName || w.partner?.name });
+}));
+// The admin can step in on a partner's order: cancel (customer refunded in full) when the partner cannot or will not.
+r.post('/partner-orders/:id/cancel', validate(z.object({ reason: z.string().trim().min(3).max(300) })), asyncH(async (req, res) => {
+  const o = await M.PartnerOrder.findById(req.params.id); if (!o) throw new HttpError(404, 'Order not found');
+  await cancelOrder(o, req.body.reason, 'admin'); await audit(req.user._id, 'partner_order.cancel', o.orderId, req.body.reason, { total: o.total }, req.ip); res.json({ ok: true });
 }));
 r.delete('/partners/:id', asyncH(async (req, res) => {
   const p = await M.Partner.findByIdAndDelete(req.params.id); if (!p) throw new HttpError(404, 'Partner not found');
@@ -170,13 +216,14 @@ r.patch('/bookings/:id', validate(z.object({ status: z.enum(['pending', 'confirm
     const { status, remarks, amount } = req.body;
     if (remarks !== undefined) b.remarks = remarks; if (amount !== undefined) b.amount = amount;
     const changed = status && status !== b.status;
-    if (changed) { b.status = status; b.timeline.push({ status, note: remarks || '' }); }
+    let back = 0; if (changed && status === 'cancelled' && b.partner) back = await refundBooking(b, `Refund for booking ${b.bookingId}: cancelled by admin`);
+    if (changed) { b.status = status; b.timeline.push({ status, note: (remarks || '') + (back ? ` (${inr(back)} returned to the customer's wallet)` : '') }); }
     await b.save();
     if (changed) {
-      await M.Notification.create({ user: b.user, title: `Booking ${b.bookingId}: ${status.replace('_', ' ')}`, body: remarks || '', link: '/bookings' });
+      await M.Notification.create({ user: b.user, title: `Booking ${b.bookingId}: ${status.replace('_', ' ')}`, body: (remarks || '') + (back ? ` ${inr(back)} was returned to your wallet.` : ''), link: '/bookings' });
     }
     // Also when the admin fills in the amount AFTER completing the booking: the commission is safe to attempt again (unique key per activity).
-    if (b.status === 'completed' && (changed || amount !== undefined)) await maybeCommission(b, req.user._id);
+    if (b.status === 'completed' && !b.partner && (changed || amount !== undefined)) await maybeCommission(b, req.user._id);
     await audit(req.user._id, 'booking.update', b.bookingId, remarks, { status, amount }, req.ip);
     res.json(b);
   }));
@@ -442,6 +489,7 @@ r.put('/settings', validate(z.object({
   wallet: z.object({ minWithdrawal: z.coerce.number().int().min(100), minDeposit: z.coerce.number().int().min(100), methods: z.array(z.string()).min(1), depositInstructions: z.string().max(600),
     tds: feeRow, service: feeRow, principalLock: z.object({ enabled: z.boolean(), mode: z.enum(['days', 'date']), days: z.coerce.number().int().min(0).max(3650), date: z.string().nullable().optional() }) }),
   vendor: z.object({ commissionPercent: pct(100).default(10), minWithdrawal: z.coerce.number().int().min(100).default(50000) }).default({}),
+  partner: z.object({ commissionPercent: pct(100).default(10), minWithdrawal: z.coerce.number().int().min(100).default(50000) }).default({}),
   contact: z.object({ whatsapp: z.string().regex(/^\d{8,15}$/, 'WhatsApp number: digits only with country code, e.g. 919876543210'), message: z.string().max(200), phone: z.string().max(40), email: z.string().max(120), address: z.string().max(200) }),
   legalReviewConfirmed: z.boolean().optional() })), asyncH(async (req, res) => {
   const { legalReviewConfirmed, ...data } = req.body; const cur = await getSettings();

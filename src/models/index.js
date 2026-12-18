@@ -50,6 +50,8 @@ const bookingSchema = new Schema({
   quantity: { type: Number, default: 1 }, address: String, preferredDate: Date, additional: String, audio: String,
   status: { type: String, enum: ['pending', 'confirmed', 'in_progress', 'completed', 'cancelled'], default: 'pending', index: true },
   amount: { type: Number, default: 0 }, remarks: String,
+  // set when the booking is for a partner's business: it then goes to that partner instead of the admin team
+  partner: { ...ref('Partner'), index: true }, partnerBusiness: ref('PartnerBusiness'), partnerName: String, businessName: String, paidAmount: { type: Number, default: 0 },
   timeline: [{ status: String, at: { type: Date, default: Date.now }, note: String }],
 }, T);
 bookingSchema.index({ createdAt: -1 });
@@ -149,18 +151,45 @@ const Partner = model('Partner', new Schema({
   partnerId: { type: String, unique: true }, name: { type: String, required: true }, businessName: { type: String, default: '' },
   mobile: { type: String, required: true, unique: true }, email: { type: String, default: '' }, passwordHash: { type: String, select: false },
   address: String, city: String, pincode: { type: String, index: true },
+  // wallet (paise): customers pay the partner straight into it (orders, booking payments, transfers). The partner withdraws after the admin approves.
+  balance: { type: Number, default: 0 }, totalReceived: { type: Number, default: 0 }, totalWithdrawn: { type: Number, default: 0 },
+  commissionPercent: { type: Number, default: null }, // null = use the default from Settings
+  bank: { holderName: String, bankName: String, accountEnc: { type: String, select: false }, last4: String, ifsc: String, type: { type: String, enum: ['savings', 'current'], default: 'savings' }, passbook: String },
   status: { type: String, enum: ['pending', 'active', 'blocked'], default: 'pending', index: true },
   rejectedReason: { type: String, default: '' },
+}, T));
+const PartnerTxn = model('PartnerTxn', new Schema({
+  partner: { ...ref('Partner'), index: true }, type: { type: String, enum: ['credit', 'debit', 'withdrawal', 'refund'] }, amount: Number, balanceAfter: Number, note: String, createdBy: String, reference: String,
+}, T));
+const PartnerWithdrawal = model('PartnerWithdrawal', new Schema({
+  partner: { ...ref('Partner'), index: true }, amount: Number, commissionPercent: Number, commission: Number, net: Number,
+  status: { type: String, enum: ['pending', 'approved', 'rejected'], default: 'pending', index: true }, remarks: String, processedAt: Date,
+  bank: { holderName: String, bankName: String, accountEnc: { type: String, select: false }, last4: String, ifsc: String, type: { type: String }, passbook: String },
+}, T));
+// Products a partner sells (the "Sales" button). trackStock false = unlimited.
+const PartnerProduct = model('PartnerProduct', new Schema({
+  productId: { type: String, unique: true }, partner: { ...ref('Partner'), required: true, index: true }, business: { ...ref('PartnerBusiness'), index: true },
+  name: { type: String, required: true }, description: { type: String, default: '' }, category: { type: String, default: '' }, unit: { type: String, default: '' },
+  price: { type: Number, required: true }, mrp: { type: Number, default: 0 }, trackStock: { type: Boolean, default: false }, stock: { type: Number, default: 0 },
+  images: [String], status: { type: String, enum: ['active', 'inactive'], default: 'active', index: true },
+}, T));
+// An order for products. The customer pays from the wallet at checkout and the money lands in the partner wallet at once.
+const PartnerOrder = model('PartnerOrder', new Schema({
+  orderId: { type: String, unique: true }, user: { ...ref('User'), index: true }, partner: { ...ref('Partner'), index: true }, business: ref('PartnerBusiness'), businessName: String, partnerName: String,
+  customerName: String, mobile: String, address: String, note: String,
+  items: [{ product: ref('PartnerProduct'), name: String, unit: String, price: Number, qty: Number, image: String }], total: Number,
+  status: { type: String, enum: ['new', 'accepted', 'ready', 'delivered', 'cancelled'], default: 'new', index: true }, remarks: String, refunded: { type: Boolean, default: false },
+  timeline: [{ status: String, note: String, at: { type: Date, default: Date.now } }],
 }, T));
 const PartnerBusiness = model('PartnerBusiness', new Schema({
   businessId: { type: String, unique: true }, partner: { type: Schema.Types.ObjectId, ref: 'Partner', required: true, index: true },
   name: { type: String, required: true }, kind: { type: String, enum: ['enterprise', 'service'], default: 'service' },
   category: { type: String, required: true, index: true }, description: { type: String, default: '' }, offerings: [String],
-  address: String, city: String, pincode: { type: String, index: true },
+  address: String, city: String, pincode: { type: String, index: true }, location: { lat: Number, lng: Number },
   contactMobile: String, whatsapp: String, email: String, website: String, hours: String, priceInfo: String, establishedYear: Number, teamSize: Number,
   images: [String],
   status: { type: String, enum: ['active', 'inactive'], default: 'active', index: true }, // the partner can switch a listing off
   hidden: { type: Boolean, default: false },                                              // the admin can hide a listing
   hiddenReason: { type: String, default: '' },
 }, T));
-module.exports = { Partner, PartnerBusiness, Counter, VendorTxn, VendorWithdrawal, UploadedFile, Vendor, EarningPlan, PlanCredit, User, PaymentAccount, Banner, Wallet, WalletTransaction, Service, Booking, Deposit, Withdrawal, Transfer, BankAccount, Referral, ReferralCommission, DailyReturn, MonthlyReturn, Notification, ApplicationSetting, AuditLog };
+module.exports = { Partner, PartnerBusiness, PartnerTxn, PartnerWithdrawal, PartnerProduct, PartnerOrder, Counter, VendorTxn, VendorWithdrawal, UploadedFile, Vendor, EarningPlan, PlanCredit, User, PaymentAccount, Banner, Wallet, WalletTransaction, Service, Booking, Deposit, Withdrawal, Transfer, BankAccount, Referral, ReferralCommission, DailyReturn, MonthlyReturn, Notification, ApplicationSetting, AuditLog };
