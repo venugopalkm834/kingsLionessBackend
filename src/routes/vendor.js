@@ -118,4 +118,7 @@ r.post('/password', validate(z.object({ current: z.string().min(1), password: pw
   v.passwordHash = await bcrypt.hash(req.body.password, 12); await v.save(); res.json({ ok: true });
 }));
 
+// An unknown vendor path must answer 404, not fall through to the customer router (which answers 401 and logs the vendor out).
+r.use((req, res, next) => next(new HttpError(404, 'This vendor feature is not available on the server yet. Deploy the latest API.')));
+
 module.exports = r;

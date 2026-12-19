@@ -230,4 +230,7 @@ r.patch('/bookings/:id', validate(z.object({ status: z.enum(['confirmed', 'in_pr
   res.json(bkOut(b));
 }));
 
+// A partner path this server does not know must answer 404 here. Without it the request falls through to the customer router, which answers 401 and logs the partner out.
+r.use((req, res, next) => next(new HttpError(404, 'This partner feature is not available on the server yet. Deploy the latest API.')));
+
 module.exports = r; module.exports.summaryOf = summaryOf; module.exports.biz = biz; module.exports.own = own;
