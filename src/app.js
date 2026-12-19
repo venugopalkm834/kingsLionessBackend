@@ -59,7 +59,8 @@ app.get('/uploads/:name', async (req, res, next) => {
 });
 
 app.get('/api/health', (req, res) => {
-    res.json({ ok: true });
+    // 'build' tells you which API version is live: open /api/health after a deploy. 'features' lists what this server has.
+    res.json({ ok: true, build: '2026-12-19-partner-sales', features: ['partner-bookings', 'partner-products', 'partner-orders', 'partner-wallet', 'booking-location'] });
 });
 
 // API routes
