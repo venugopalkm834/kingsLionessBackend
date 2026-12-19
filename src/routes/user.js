@@ -4,6 +4,7 @@ const { Service, Booking, Banner, Deposit, PaymentAccount, Withdrawal, Transfer,
 const { vcredit } = require('../utils/vendorWallet');
 const { Partner, PartnerBusiness, PartnerProduct, PartnerOrder } = require('../models');
 const { newOrderId } = require('../utils/partners');
+const { resolveMapLink } = require('../utils/maplink');
 const { payPartner, refundBooking, reserveStock, restoreStock, cancelOrder, orderRef } = require('../utils/partnerPay');
 const { ids, HttpError, asyncH, withTx, enc, page, inr, fmtDate } = require('../utils/helpers');
 const { auth, validate, idem, upload, uploadAudio } = require('../middleware');
@@ -77,17 +78,19 @@ const bookingSchema = z.object({
   quantity: z.coerce.number().int().min(1).max(1000).default(1), mobile: z.string().regex(/^[6-9]\d{9}$/, 'Enter a valid 10-digit mobile'),
   address: z.string().min(5).max(400), preferredDate: z.coerce.date().refine((d) => d >= new Date(Date.now() - 864e5), 'Date cannot be in the past'),
   additional: z.string().max(1000).optional(),
+  lat: z.coerce.number().min(6).max(37.5).optional(), lng: z.coerce.number().min(68).max(98).optional(),
 });
 r.post('/bookings', uploadAudio.single('audio'), validate(bookingSchema), asyncH(async (req, res) => {
   const b = req.body; let svc = null;
   if (b.serviceId) { svc = await Service.findOne({ _id: b.serviceId, active: true }); if (!svc) throw new HttpError(400, 'Service unavailable'); }
   const u = req.user;
   const bk = await Booking.create({ bookingId: ids.booking(), user: u._id, service: svc?._id, category: svc?.name || b.category || 'Others', serviceName: b.serviceName,
-    customerName: u.name, username: u.username, userCode: u.userId, mobile: b.mobile, description: b.description, quantity: b.quantity, address: b.address,
+    customerName: u.name, username: u.username, userCode: u.userId, mobile: b.mobile, description: b.description, quantity: b.quantity, address: b.address, location: (b.lat != null && b.lng != null) ? { lat: b.lat, lng: b.lng } : undefined, 
     preferredDate: b.preferredDate, additional: b.additional, audio: req.file ? '/uploads/' + req.file.filename : undefined, timeline: [{ status: 'pending', note: 'Booking received' }] });
   await notifyAdmin('New booking ' + bk.bookingId, `${u.name} booked ${b.serviceName}${req.file ? ' (voice note attached)' : ''}`, '/admin/bookings');
   res.status(201).json(bk);
 }));
+r.post('/resolve-map-link', validate(z.object({ url: z.string().trim().url().max(500) })), asyncH(async (req, res) => res.json({ location: await resolveMapLink(req.body.url) })));
 r.get('/bookings', asyncH(async (req, res) => {
   const { p, l, skip } = page(req.query); const q = { user: req.user._id }; if (req.query.status) q.status = req.query.status;
   const [items, total] = await Promise.all([Booking.find(q).sort({ createdAt: -1 }).skip(skip).limit(l), Booking.countDocuments(q)]);
@@ -141,6 +144,7 @@ r.post('/my-orders/:id/cancel', asyncH(async (req, res) => {
 const partnerBookSchema = z.object({
   mobile: z.string().regex(/^[6-9]\d{9}$/, 'Enter a valid 10-digit mobile'), address: z.string().min(5).max(400), quantity: z.coerce.number().int().min(1).max(1000).default(1),
   preferredDate: z.coerce.date().refine((d) => d >= new Date(Date.now() - 864e5), 'Date cannot be in the past'), description: z.string().max(1000).optional(), additional: z.string().max(1000).optional(),
+  lat: z.coerce.number().min(6).max(37.5).optional(), lng: z.coerce.number().min(68).max(98).optional(),
 });
 r.post('/partner-businesses/:id/book', validate(partnerBookSchema), asyncH(async (req, res) => {
   const { Partner, PartnerBusiness } = require('../models');
@@ -148,7 +152,7 @@ r.post('/partner-businesses/:id/book', validate(partnerBookSchema), asyncH(async
   const partner = await Partner.findOne({ _id: biz.partner, status: 'active' }); if (!partner) throw new HttpError(404, 'This service is not available right now');
   const b = req.body; const u = req.user;
   const bk = await Booking.create({ bookingId: ids.booking(), user: u._id, category: biz.category, serviceName: biz.name, customerName: u.name, username: u.username, userCode: u.userId, mobile: b.mobile, description: b.description,
-    quantity: b.quantity, address: b.address, preferredDate: b.preferredDate, additional: b.additional, partner: partner._id, partnerBusiness: biz._id, partnerName: partner.businessName || partner.name, businessName: biz.name,
+    quantity: b.quantity, address: b.address, location: (b.lat != null && b.lng != null) ? { lat: b.lat, lng: b.lng } : undefined, preferredDate: b.preferredDate, additional: b.additional, partner: partner._id, partnerBusiness: biz._id, partnerName: partner.businessName || partner.name, businessName: biz.name,
     timeline: [{ status: 'pending', note: 'Booking sent to ' + (partner.businessName || partner.name) }] });
   await notifyAdmin('New partner booking ' + bk.bookingId, `${u.name} booked "${biz.name}" with ${partner.businessName || partner.name}`, '/admin/bookings');
   res.status(201).json(bk);

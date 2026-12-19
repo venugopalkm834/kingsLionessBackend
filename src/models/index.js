@@ -47,7 +47,7 @@ const Service = model('Service', new Schema({
 const bookingSchema = new Schema({
   bookingId: { type: String, unique: true }, user: { ...ref('User'), index: true }, service: ref('Service'),
   category: String, serviceName: String, customerName: String, username: String, userCode: String, mobile: String, description: String,
-  quantity: { type: Number, default: 1 }, address: String, preferredDate: Date, additional: String, audio: String,
+  quantity: { type: Number, default: 1 }, address: String, location: { lat: Number, lng: Number }, preferredDate: Date, additional: String, audio: String,
   status: { type: String, enum: ['pending', 'confirmed', 'in_progress', 'completed', 'cancelled'], default: 'pending', index: true },
   amount: { type: Number, default: 0 }, remarks: String,
   // set when the booking is for a partner's business: it then goes to that partner instead of the admin team
