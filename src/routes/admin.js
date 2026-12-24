@@ -20,7 +20,7 @@ r.patch('/vendors/:id', validate(z.object({ status: z.enum(['pending', 'active',
 // Credit the money a vendor has earned (or take it back). Every change is in the vendor's statement and the audit log.
 r.post('/vendors/:id/wallet', validate(z.object({ direction: z.enum(['credit', 'debit']), amount: z.coerce.number().int().min(1), reason: z.string().min(3).max(300) })), asyncH(async (req, res) => {
   const { direction, amount, reason } = req.body; const v = await M.Vendor.findById(req.params.id); if (!v) throw new HttpError(404, 'Vendor not found');
-  const out = direction === 'credit' ? await vcredit(v._id, amount, 'credit', reason, 'admin') : await vdebit(v._id, amount, 'debit', reason, 'admin');
+  const out = direction === 'credit' ? await vcredit(v._id, amount, 'credit', reason, 'admin') : await vdebit(v._id, amount, 'debit', reason, 'admin', true);
   await audit(req.user._id, 'vendor.wallet_' + direction, v.vendorId, reason, { amount }, req.ip); res.json({ balance: out.balance });
 }));
 r.get('/vendors/:id/transactions', asyncH(async (req, res) => res.json(await M.VendorTxn.find({ vendor: req.params.id }).sort({ createdAt: -1 }).limit(100))));
@@ -94,7 +94,7 @@ r.patch('/partners/:id', validate(z.object({ status: z.enum(['pending', 'active'
 // Credit or take back money in a partner wallet (every change is in the partner's statement and the audit log).
 r.post('/partners/:id/wallet', validate(z.object({ direction: z.enum(['credit', 'debit']), amount: z.coerce.number().int().min(1), reason: z.string().min(3).max(300) })), asyncH(async (req, res) => {
   const { direction, amount, reason } = req.body; const p = await M.Partner.findById(req.params.id); if (!p) throw new HttpError(404, 'Partner not found');
-  const out = direction === 'credit' ? await pcredit(p._id, amount, 'credit', reason, 'admin') : await pdebit(p._id, amount, 'debit', reason, 'admin');
+  const out = direction === 'credit' ? await pcredit(p._id, amount, 'credit', reason, 'admin') : await pdebit(p._id, amount, 'debit', reason, 'admin', undefined, true);
   await audit(req.user._id, 'partner.wallet_' + direction, p.partnerId, reason, { amount }, req.ip); res.json({ balance: out.balance });
 }));
 // ---- Partner withdrawals: approve after paying, or reject (the money goes back to the partner wallet) ----

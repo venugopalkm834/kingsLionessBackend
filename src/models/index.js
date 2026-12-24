@@ -176,7 +176,7 @@ const PartnerProduct = model('PartnerProduct', new Schema({
 // An order for products. The customer pays from the wallet at checkout and the money lands in the partner wallet at once.
 const PartnerOrder = model('PartnerOrder', new Schema({
   orderId: { type: String, unique: true }, user: { ...ref('User'), index: true }, partner: { ...ref('Partner'), index: true }, business: ref('PartnerBusiness'), businessName: String, partnerName: String,
-  customerName: String, mobile: String, address: String, note: String,
+  customerName: String, mobile: String, address: String, location: { lat: Number, lng: Number }, note: String,
   items: [{ product: ref('PartnerProduct'), name: String, unit: String, price: Number, qty: Number, image: String }], total: Number,
   status: { type: String, enum: ['new', 'accepted', 'ready', 'delivered', 'cancelled'], default: 'new', index: true }, remarks: String, refunded: { type: Boolean, default: false },
   timeline: [{ status: String, note: String, at: { type: Date, default: Date.now } }],

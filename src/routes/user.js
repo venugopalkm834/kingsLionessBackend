@@ -111,7 +111,8 @@ r.post('/partner-businesses/:id/pay', validate(z.object({ amount: z.coerce.numbe
 
 // ---- Order products: pay from the wallet at checkout, the money goes straight into the partner wallet ----
 const orderSchema = z.object({ items: z.array(z.object({ productId: z.string().min(1), qty: z.coerce.number().int().min(1).max(100) })).min(1).max(30),
-  mobile: z.string().regex(/^[6-9]\d{9}$/, 'Enter a valid 10-digit mobile'), address: z.string().trim().min(5).max(400), note: z.string().trim().max(300).optional().default('') });
+  mobile: z.string().regex(/^[6-9]\d{9}$/, 'Enter a valid 10-digit mobile'), address: z.string().trim().min(5).max(400), note: z.string().trim().max(300).optional().default(''),
+  lat: z.coerce.number().min(6).max(37.5).optional(), lng: z.coerce.number().min(68).max(98).optional() });
 r.post('/partner-businesses/:id/order', validate(orderSchema), asyncH(async (req, res) => {
   const biz = await PartnerBusiness.findOne({ _id: req.params.id, status: 'active', hidden: { $ne: true } }); const partner = biz && await Partner.findOne({ _id: biz.partner, status: 'active' }); if (!partner) throw new HttpError(404, 'This business is not available');
   const want = new Map(); req.body.items.forEach((i) => want.set(i.productId, (want.get(i.productId) || 0) + i.qty));
@@ -126,7 +127,7 @@ r.post('/partner-businesses/:id/order', validate(orderSchema), asyncH(async (req
   catch (e) { await restoreStock(lines); throw e; }
   let o;
   try {
-    o = await PartnerOrder.create({ orderId, user: req.user._id, partner: partner._id, business: biz._id, businessName: biz.name, partnerName: label, customerName: req.user.name, mobile: req.body.mobile, address: req.body.address, note: req.body.note,
+    o = await PartnerOrder.create({ orderId, user: req.user._id, partner: partner._id, business: biz._id, businessName: biz.name, partnerName: label, customerName: req.user.name, mobile: req.body.mobile, address: req.body.address, location: (req.body.lat != null && req.body.lng != null) ? { lat: req.body.lat, lng: req.body.lng } : undefined, note: req.body.note,
       items: lines.map(({ track, ...l }) => l), total, timeline: [{ status: 'new', note: 'Order placed and paid from wallet' }] });
   } catch (e) { // could not save the order: give everything back
     await restoreStock(lines); const { refundToUser } = require('../utils/partnerPay'); await refundToUser(req.user._id, partner._id, total, `Order ${orderId} could not be saved, refunded`, orderId).catch(() => {}); throw e; }

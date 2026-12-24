@@ -157,7 +157,7 @@ r.post('/products/:id/images/remove', validate(z.object({ path: z.string().min(1
 
 // ---------------- orders (customers pay at checkout, the money is already in your wallet) ----------------
 const ORDER_NEXT = { new: ['accepted', 'cancelled'], accepted: ['ready', 'delivered', 'cancelled'], ready: ['delivered', 'cancelled'], delivered: [], cancelled: [] };
-const ordOut = (o) => ({ id: o._id, orderId: o.orderId, businessName: o.businessName, customerName: o.customerName, mobile: o.mobile, address: o.address, note: o.note || '', items: o.items, total: o.total, status: o.status, remarks: o.remarks || '', timeline: o.timeline, createdAt: o.createdAt, next: ORDER_NEXT[o.status] || [] });
+const ordOut = (o) => ({ id: o._id, orderId: o.orderId, businessName: o.businessName, customerName: o.customerName, mobile: o.mobile, address: o.address, location: o.location?.lat != null ? { lat: o.location.lat, lng: o.location.lng } : null, note: o.note || '', items: o.items, total: o.total, status: o.status, remarks: o.remarks || '', timeline: o.timeline, createdAt: o.createdAt, next: ORDER_NEXT[o.status] || [] });
 r.get('/orders', asyncH(async (req, res) => { const q = { partner: req.partner._id }; if (req.query.status) q.status = String(req.query.status); res.json((await PartnerOrder.find(q).sort({ createdAt: -1 }).limit(200)).map(ordOut)); }));
 r.patch('/orders/:id', validate(z.object({ status: z.enum(['accepted', 'ready', 'delivered', 'cancelled']), remarks: z.string().trim().max(500).optional() })), asyncH(async (req, res) => {
   const o = await PartnerOrder.findOne({ _id: req.params.id, partner: req.partner._id }); if (!o) throw new HttpError(404, 'Order not found');

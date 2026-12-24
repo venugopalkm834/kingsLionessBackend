@@ -16,9 +16,10 @@ async function vcredit(vendorId, amount, type, note, by) {
   const v = await Vendor.findByIdAndUpdate(vendorId, { $inc: inc }, { new: true }); if (!v) throw new HttpError(404, 'Vendor not found');
   await VendorTxn.create({ vendor: vendorId, type, amount, balanceAfter: v.balance, note, createdBy: by }); return v;
 }
-async function vdebit(vendorId, amount, type, note, by) {
+// allowNegative: only for an admin deduction. The vendor then owes that amount; later payments first pay it off and no withdrawal is possible meanwhile.
+async function vdebit(vendorId, amount, type, note, by, allowNegative = false) {
   if (!Number.isInteger(amount) || amount < 1) throw new HttpError(400, 'Invalid amount');
-  const v = await Vendor.findOneAndUpdate({ _id: vendorId, balance: { $gte: amount } }, { $inc: { balance: -amount } }, { new: true });
+  const v = await Vendor.findOneAndUpdate(allowNegative ? { _id: vendorId } : { _id: vendorId, balance: { $gte: amount } }, { $inc: { balance: -amount } }, { new: true });
   if (!v) throw new HttpError(400, 'Insufficient wallet balance');
   await VendorTxn.create({ vendor: vendorId, type, amount, balanceAfter: v.balance, note, createdBy: by }); return v;
 }
