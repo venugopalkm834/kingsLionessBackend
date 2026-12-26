@@ -10,6 +10,7 @@ const { cancelOrder, refundBooking } = require('../utils/partnerPay');
 const { signPartner, partnerAuth, validate, uploadImage, upload } = require('../middleware');
 const { notifyAdmin, getSettings } = require('../utils/ledger');
 const { resolveMapLink } = require('../utils/maplink');
+const { mountNotices } = require('../utils/notify');
 
 const mobile = z.string().regex(/^[6-9]\d{9}$/, 'Enter a valid 10-digit mobile');
 const pw = z.string().min(8).regex(/[A-Za-z]/, 'needs a letter').regex(/\d/, 'needs a number');
@@ -158,7 +159,13 @@ r.post('/products/:id/images/remove', validate(z.object({ path: z.string().min(1
 // ---------------- orders (customers pay at checkout, the money is already in your wallet) ----------------
 const ORDER_NEXT = { new: ['accepted', 'cancelled'], accepted: ['ready', 'delivered', 'cancelled'], ready: ['delivered', 'cancelled'], delivered: [], cancelled: [] };
 const ordOut = (o) => ({ id: o._id, orderId: o.orderId, businessName: o.businessName, customerName: o.customerName, mobile: o.mobile, address: o.address, location: o.location?.lat != null ? { lat: o.location.lat, lng: o.location.lng } : null, note: o.note || '', items: o.items, total: o.total, status: o.status, remarks: o.remarks || '', timeline: o.timeline, createdAt: o.createdAt, next: ORDER_NEXT[o.status] || [] });
-r.get('/orders', asyncH(async (req, res) => { const q = { partner: req.partner._id }; if (req.query.status) q.status = String(req.query.status); res.json((await PartnerOrder.find(q).sort({ createdAt: -1 }).limit(200)).map(ordOut)); }));
+// Older orders were saved without the product photo: fill it in from the product so every line shows its picture.
+const withPhotos = async (orders) => {
+  const need = [...new Set(orders.flatMap((o) => o.items.filter((i) => !i.image && i.product).map((i) => String(i.product))))];
+  const imgs = new Map(need.length ? (await PartnerProduct.find({ _id: { $in: need } }).select('images')).map((p) => [String(p._id), (p.images || [])[0]]) : []);
+  return orders.map((o) => { const out = ordOut(o); out.items = o.items.map((i) => ({ name: i.name, unit: i.unit, price: i.price, qty: i.qty, product: i.product, image: i.image || imgs.get(String(i.product)) || '' })); return out; });
+};
+r.get('/orders', asyncH(async (req, res) => { const q = { partner: req.partner._id }; if (req.query.status) q.status = String(req.query.status); res.json(await withPhotos(await PartnerOrder.find(q).sort({ createdAt: -1 }).limit(200))); }));
 r.patch('/orders/:id', validate(z.object({ status: z.enum(['accepted', 'ready', 'delivered', 'cancelled']), remarks: z.string().trim().max(500).optional() })), asyncH(async (req, res) => {
   const o = await PartnerOrder.findOne({ _id: req.params.id, partner: req.partner._id }); if (!o) throw new HttpError(404, 'Order not found');
   const { status, remarks } = req.body;
@@ -229,6 +236,8 @@ r.patch('/bookings/:id', validate(z.object({ status: z.enum(['confirmed', 'in_pr
   if (changed) await Notification.create({ user: b.user, title: `Booking ${b.bookingId}: ${status.replace('_', ' ')}`, body: (remarks || `${req.partner.businessName || req.partner.name} updated your booking`) + (back ? `. ${inr(back)} was returned to your wallet.` : ''), link: '/bookings' }).catch(() => {});
   res.json(bkOut(b));
 }));
+
+mountNotices(r, 'partner', (req) => req.partner._id);
 
 // A partner path this server does not know must answer 404 here. Without it the request falls through to the customer router, which answers 401 and logs the partner out.
 r.use((req, res, next) => next(new HttpError(404, 'This partner feature is not available on the server yet. Deploy the latest API.')));

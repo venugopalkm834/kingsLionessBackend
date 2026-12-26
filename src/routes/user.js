@@ -5,6 +5,7 @@ const { vcredit } = require('../utils/vendorWallet');
 const { Partner, PartnerBusiness, PartnerProduct, PartnerOrder } = require('../models');
 const { newOrderId } = require('../utils/partners');
 const { resolveMapLink } = require('../utils/maplink');
+const { notifyPartner, notifyVendor } = require('../utils/notify');
 const { payPartner, refundBooking, reserveStock, restoreStock, cancelOrder, orderRef } = require('../utils/partnerPay');
 const { ids, HttpError, asyncH, withTx, enc, page, inr, fmtDate } = require('../utils/helpers');
 const { auth, validate, idem, upload, uploadAudio } = require('../middleware');
@@ -131,6 +132,7 @@ r.post('/partner-businesses/:id/order', validate(orderSchema), asyncH(async (req
       items: lines.map(({ track, ...l }) => l), total, timeline: [{ status: 'new', note: 'Order placed and paid from wallet' }] });
   } catch (e) { // could not save the order: give everything back
     await restoreStock(lines); const { refundToUser } = require('../utils/partnerPay'); await refundToUser(req.user._id, partner._id, total, `Order ${orderId} could not be saved, refunded`, orderId).catch(() => {}); throw e; }
+  await notifyPartner(partner._id, 'New order ' + orderId, `${req.user.name} ordered ${lines.length} product${lines.length === 1 ? '' : 's'} worth ${inr(total)}. The money is in your wallet. Accept the order to deliver it.`);
   await notifyAdmin('New partner order ' + orderId, `${req.user.name} ordered from ${label}: ${inr(total)}`, '/admin/partners').catch(() => {});
   res.status(201).json({ id: o._id, orderId, total, status: o.status });
 }));
@@ -155,6 +157,7 @@ r.post('/partner-businesses/:id/book', validate(partnerBookSchema), asyncH(async
   const bk = await Booking.create({ bookingId: ids.booking(), user: u._id, category: biz.category, serviceName: biz.name, customerName: u.name, username: u.username, userCode: u.userId, mobile: b.mobile, description: b.description,
     quantity: b.quantity, address: b.address, location: (b.lat != null && b.lng != null) ? { lat: b.lat, lng: b.lng } : undefined, preferredDate: b.preferredDate, additional: b.additional, partner: partner._id, partnerBusiness: biz._id, partnerName: partner.businessName || partner.name, businessName: biz.name,
     timeline: [{ status: 'pending', note: 'Booking sent to ' + (partner.businessName || partner.name) }] });
+  await notifyPartner(partner._id, 'New booking ' + bk.bookingId, `${u.name} (${b.mobile}) booked "${biz.name}". Open your dashboard to accept it.`);
   await notifyAdmin('New partner booking ' + bk.bookingId, `${u.name} booked "${biz.name}" with ${partner.businessName || partner.name}`, '/admin/bookings');
   res.status(201).json(bk);
 }));
@@ -162,6 +165,7 @@ r.post('/bookings/:id/cancel', asyncH(async (req, res) => {
   const b = await Booking.findOne({ _id: req.params.id, user: req.user._id });
   if (!b) throw new HttpError(404, 'Booking not found'); if (b.status !== 'pending') throw new HttpError(400, 'Only pending bookings can be cancelled');
   const back = await refundBooking(b, `Refund for cancelled booking ${b.bookingId}`);
+  if (b.partner) await notifyPartner(b.partner, 'Booking ' + b.bookingId + ' cancelled', `${b.customerName} cancelled this booking${back ? '. ' + inr(back) + ' was returned to the customer from your wallet' : ''}.`);
   b.status = 'cancelled'; b.timeline.push({ status: 'cancelled', note: 'Cancelled by customer' + (back ? `. ${inr(back)} returned to your wallet` : '') }); await b.save(); res.json(b);
 }));
 
@@ -272,8 +276,8 @@ const PARTNER_ID = /^KLP\d{3,}$/i; // a partner ID (KLP1001) works the same way 
 const findPartner = async (value) => { const p = await Partner.findOne({ partnerId: String(value).trim().toUpperCase(), status: 'active' }); if (!p) throw new HttpError(404, 'No partner found'); return p; };
 const findVendor = async (value) => { const v = await Vendor.findOne({ vendorId: String(value).trim().toUpperCase(), status: 'active' }); if (!v) throw new HttpError(404, 'No vendor found'); return v; };
 r.get('/wallet/lookup', asyncH(async (req, res) => {
-  if (req.query.by !== 'mobile' && PARTNER_ID.test(String(req.query.value || '').trim())) { const p = await findPartner(req.query.value); return res.json({ name: p.businessName || p.name, userId: p.partnerId, mobile: '', vendor: true }); }
-  if (req.query.by !== 'mobile' && VENDOR_ID.test(String(req.query.value || '').trim())) { const v = await findVendor(req.query.value); return res.json({ name: v.companyName, userId: v.vendorId, mobile: '', vendor: true }); }
+  if (req.query.by !== 'mobile' && PARTNER_ID.test(String(req.query.value || '').trim())) { const p = await findPartner(req.query.value); return res.json({ name: p.businessName || p.name, userId: p.partnerId, mobile: '', vendor: true, kind: 'partner' }); }
+  if (req.query.by !== 'mobile' && VENDOR_ID.test(String(req.query.value || '').trim())) { const v = await findVendor(req.query.value); return res.json({ name: v.companyName, userId: v.vendorId, mobile: '', vendor: true, kind: 'vendor' }); }
   const u = await findRecipient(req, req.query.by === 'mobile' ? 'mobile' : 'userId', req.query.value);
   res.json({ name: u.name, userId: u.userId, mobile: u.mobile ? `******${String(u.mobile).slice(-4)}` : '' });
 }));
@@ -285,7 +289,7 @@ r.post('/wallet/transfers', validate(z.object({ by: z.enum(['userId', 'mobile', 
   if (by !== 'mobile' && PARTNER_ID.test(String(value || '').trim())) {
     const p = await findPartner(value); const reference = ids.txn('PPY'); const label = p.businessName || p.name;
     await payPartner(req.user, p, amount, `To partner ${p.partnerId} ${label}`, `Payment from ${req.user.name} (${req.user.userId})${note ? ' - ' + note : ''}`, reference);
-    return res.status(201).json({ reference, amount, note, status: 'completed', createdAt: new Date(), recipientName: label, toUserId: p.partnerId, vendor: true });
+    return res.status(201).json({ reference, amount, note, status: 'completed', createdAt: new Date(), recipientName: label, toUserId: p.partnerId, vendor: true, kind: 'partner' });
   }
   if (by !== 'mobile' && VENDOR_ID.test(String(value || '').trim())) {
     // ---- payment to a vendor: earned income leaves the user's wallet, the vendor wallet is credited at once ----
@@ -294,7 +298,8 @@ r.post('/wallet/transfers', validate(z.object({ by: z.enum(['userId', 'mobile', 
     try { await vcredit(v._id, amount, 'credit', `Payment from ${req.user.name} (${req.user.userId})${note ? ' - ' + note : ''}`, 'user'); }
     catch (e) { await credit(null, { userId: req.user._id, amount, bucket: 'earned', type: 'transfer_refund', note: 'Vendor payment failed, refunded', relatedId: reference }).catch(() => {}); throw e; }
     await Wallet.updateOne({ user: req.user._id }, { $inc: { totalTransfers: amount } }).catch(() => {});
-    return res.status(201).json({ reference, amount, note, status: 'completed', createdAt: new Date(), recipientName: v.companyName, toUserId: v.vendorId, vendor: true });
+    await notifyVendor(v._id, 'Payment received', `${inr(amount)} from ${req.user.name} (${req.user.userId}) is in your wallet${note ? ' - ' + note : ''}`, '/vendor-portal/wallet');
+    return res.status(201).json({ reference, amount, note, status: 'completed', createdAt: new Date(), recipientName: v.companyName, toUserId: v.vendorId, vendor: true, kind: 'vendor' });
   }
   if (key) { const ex = await Transfer.findOne({ from: req.user._id, idemKey: key }); if (ex) return res.json(ex); }
   const to = await findRecipient(req, by, value);

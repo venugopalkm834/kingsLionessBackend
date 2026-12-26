@@ -6,6 +6,7 @@ const { auth, role, validate, upload } = require('../middleware');
 const { getSettings, credit, debit, notify, audit, dailyPercent, lockInfo, lockDate } = require('../utils/ledger');
 const { vcredit, vdebit } = require('../utils/vendorWallet');
 const { pcredit, pdebit } = require('../utils/partnerWallet');
+const { notifyPartner, notifyVendor } = require('../utils/notify');
 const { refundBooking, cancelOrder } = require('../utils/partnerPay');
 const { runDailyReturns, runMonthEnd, openPlan } = require('../utils/returns');
 const { approveCommission, addCommission, depositCommission } = require('../utils/referral');
@@ -15,12 +16,16 @@ r.get('/vendors', asyncH(async (req, res) => res.json(await list(M.Vendor, req, 
 r.patch('/vendors/:id', validate(z.object({ status: z.enum(['pending', 'active', 'blocked']).optional(), commissionPercent: z.union([z.coerce.number().min(0).max(100), z.null()]).optional() }).refine((b) => b.status !== undefined || b.commissionPercent !== undefined, 'Nothing to change')), asyncH(async (req, res) => {
   const v = await M.Vendor.findByIdAndUpdate(req.params.id, req.body, { new: true }); if (!v) throw new HttpError(404, 'Vendor not found');
   const what = req.body.status !== undefined ? 'vendor.' + req.body.status : 'vendor.commission';
+  if (req.body.status === 'active') await notifyVendor(v._id, 'Your vendor account is approved', 'Customers can now see your business and pay you.');
+  else if (req.body.status === 'blocked') await notifyVendor(v._id, 'Your vendor account is blocked', 'Please contact the administrator.');
+  if (req.body.commissionPercent !== undefined) await notifyVendor(v._id, 'Commission updated', req.body.commissionPercent === null ? 'The default commission now applies to your withdrawals.' : `The commission on your withdrawals is now ${req.body.commissionPercent}%.`, '/vendor-portal/wallet');
   await audit(req.user._id, what, v.vendorId, null, { company: v.companyName, ...req.body }, req.ip); res.json(v);
 }));
 // Credit the money a vendor has earned (or take it back). Every change is in the vendor's statement and the audit log.
 r.post('/vendors/:id/wallet', validate(z.object({ direction: z.enum(['credit', 'debit']), amount: z.coerce.number().int().min(1), reason: z.string().min(3).max(300) })), asyncH(async (req, res) => {
   const { direction, amount, reason } = req.body; const v = await M.Vendor.findById(req.params.id); if (!v) throw new HttpError(404, 'Vendor not found');
   const out = direction === 'credit' ? await vcredit(v._id, amount, 'credit', reason, 'admin') : await vdebit(v._id, amount, 'debit', reason, 'admin', true);
+  await notifyVendor(v._id, direction === 'credit' ? 'Money added to your wallet' : 'Money deducted from your wallet', `${inr(amount)} ${direction === 'credit' ? 'added' : 'deducted'} by the administrator. Reason: ${reason}.${out.balance < 0 ? ' Your wallet is now below zero.' : ''}`, '/vendor-portal/wallet');
   await audit(req.user._id, 'vendor.wallet_' + direction, v.vendorId, reason, { amount }, req.ip); res.json({ balance: out.balance });
 }));
 r.get('/vendors/:id/transactions', asyncH(async (req, res) => res.json(await M.VendorTxn.find({ vendor: req.params.id }).sort({ createdAt: -1 }).limit(100))));
@@ -37,6 +42,7 @@ r.patch('/vendor-withdrawals/:id', validate(z.object({ status: z.enum(['approved
   if (!w) throw new HttpError(409, 'This request was already decided');
   if (status === 'approved') await M.Vendor.updateOne({ _id: w.vendor }, { $inc: { totalWithdrawn: w.net } });
   else await vcredit(w.vendor, w.amount, 'refund', 'Withdrawal rejected: ' + remarks, 'admin');
+  await notifyVendor(w.vendor, status === 'approved' ? 'Withdrawal approved' : 'Withdrawal rejected', status === 'approved' ? `${inr(w.net)} is on its way to your bank account (${inr(w.commission)} commission kept).` : `${inr(w.amount)} was returned to your wallet. Reason: ${remarks}`, '/vendor-portal/wallet');
   await audit(req.user._id, 'vendor_withdrawal.' + status, String(w._id), remarks, { amount: w.amount, net: w.net }, req.ip); res.json({ ok: true });
 }));
 r.get('/vendor-withdrawals/:id/reveal', asyncH(async (req, res) => {
@@ -89,12 +95,16 @@ r.patch('/partners/:id', validate(z.object({ status: z.enum(['pending', 'active'
   const set = {}; if (req.body.status) { set.status = req.body.status; set.rejectedReason = req.body.status === 'blocked' ? req.body.reason : ''; } if (req.body.commissionPercent !== undefined) set.commissionPercent = req.body.commissionPercent;
   if (!Object.keys(set).length) throw new HttpError(400, 'Nothing to change');
   const p = await M.Partner.findByIdAndUpdate(req.params.id, set, { new: true }); if (!p) throw new HttpError(404, 'Partner not found');
+  if (req.body.status === 'active') await notifyPartner(p._id, 'Your partner account is approved', 'You can now add your businesses and products. Customers can see them, book and pay you.');
+  else if (req.body.status === 'blocked') await notifyPartner(p._id, 'Your partner account is blocked', req.body.reason ? 'Reason: ' + req.body.reason : 'Please contact the administrator.');
+  if (req.body.commissionPercent !== undefined) await notifyPartner(p._id, 'Commission updated', req.body.commissionPercent === null ? 'The default commission now applies to your withdrawals.' : `The commission on your withdrawals is now ${req.body.commissionPercent}%.`, '/partner-portal/wallet');
   await audit(req.user._id, req.body.status ? 'partner.' + req.body.status : 'partner.commission', p.partnerId, req.body.reason || null, { name: p.businessName || p.name, ...set }, req.ip); res.json(p);
 }));
 // Credit or take back money in a partner wallet (every change is in the partner's statement and the audit log).
 r.post('/partners/:id/wallet', validate(z.object({ direction: z.enum(['credit', 'debit']), amount: z.coerce.number().int().min(1), reason: z.string().min(3).max(300) })), asyncH(async (req, res) => {
   const { direction, amount, reason } = req.body; const p = await M.Partner.findById(req.params.id); if (!p) throw new HttpError(404, 'Partner not found');
   const out = direction === 'credit' ? await pcredit(p._id, amount, 'credit', reason, 'admin') : await pdebit(p._id, amount, 'debit', reason, 'admin', undefined, true);
+  await notifyPartner(p._id, direction === 'credit' ? 'Money added to your wallet' : 'Money deducted from your wallet', `${inr(amount)} ${direction === 'credit' ? 'added' : 'deducted'} by the administrator. Reason: ${reason}.${out.balance < 0 ? ' Your wallet is now below zero.' : ''}`, '/partner-portal/wallet');
   await audit(req.user._id, 'partner.wallet_' + direction, p.partnerId, reason, { amount }, req.ip); res.json({ balance: out.balance });
 }));
 // ---- Partner withdrawals: approve after paying, or reject (the money goes back to the partner wallet) ----
@@ -109,6 +119,7 @@ r.patch('/partner-withdrawals/:id', validate(z.object({ status: z.enum(['approve
   if (!w) throw new HttpError(409, 'This request was already decided');
   if (status === 'approved') await M.Partner.updateOne({ _id: w.partner }, { $inc: { totalWithdrawn: w.net } });
   else await pcredit(w.partner, w.amount, 'refund', 'Withdrawal rejected: ' + remarks, 'admin');
+  await notifyPartner(w.partner, status === 'approved' ? 'Withdrawal approved' : 'Withdrawal rejected', status === 'approved' ? `${inr(w.net)} is on its way to your bank account (${inr(w.commission)} commission kept).` : `${inr(w.amount)} was returned to your wallet. Reason: ${remarks}`, '/partner-portal/wallet');
   await audit(req.user._id, 'partner_withdrawal.' + status, String(w._id), remarks, { amount: w.amount, net: w.net }, req.ip); res.json({ ok: true });
 }));
 r.get('/partner-withdrawals/:id/reveal', asyncH(async (req, res) => {
@@ -131,6 +142,7 @@ r.delete('/partners/:id', asyncH(async (req, res) => {
 // The admin can hide one business listing from customers (and show it again).
 r.patch('/partner-businesses/:id', validate(z.object({ hidden: z.boolean(), reason: z.string().trim().max(300).optional().default('') })), asyncH(async (req, res) => {
   const b = await M.PartnerBusiness.findByIdAndUpdate(req.params.id, { hidden: req.body.hidden, hiddenReason: req.body.hidden ? req.body.reason : '' }, { new: true }); if (!b) throw new HttpError(404, 'Business not found');
+  await notifyPartner(b.partner, req.body.hidden ? 'A business was hidden' : 'A business is visible again', req.body.hidden ? `"${b.name}" is hidden from customers.${req.body.reason ? ' Reason: ' + req.body.reason : ''}` : `"${b.name}" is visible to customers again.`);
   await audit(req.user._id, req.body.hidden ? 'partner_business.hide' : 'partner_business.show', b.businessId, req.body.reason || null, { name: b.name }, req.ip); res.json({ ok: true, hidden: b.hidden });
 }));
 // ---- Notification sound (applies to every user and admin) ----
@@ -219,6 +231,7 @@ r.patch('/bookings/:id', validate(z.object({ status: z.enum(['pending', 'confirm
     let back = 0; if (changed && status === 'cancelled' && b.partner) back = await refundBooking(b, `Refund for booking ${b.bookingId}: cancelled by admin`);
     if (changed) { b.status = status; b.timeline.push({ status, note: (remarks || '') + (back ? ` (${inr(back)} returned to the customer's wallet)` : '') }); }
     await b.save();
+    if (changed && b.partner) await notifyPartner(b.partner, `Booking ${b.bookingId}: ${status.replace('_', ' ')}`, 'Changed by the administrator.' + (back ? ` ${inr(back)} was returned to the customer from your wallet.` : ''));
     if (changed) {
       await M.Notification.create({ user: b.user, title: `Booking ${b.bookingId}: ${status.replace('_', ' ')}`, body: (remarks || '') + (back ? ` ${inr(back)} was returned to your wallet.` : ''), link: '/bookings' });
     }

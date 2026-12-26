@@ -2,6 +2,8 @@ const { Booking, PartnerProduct, PartnerOrder, Wallet, Notification } = require(
 const { HttpError, ids, withTx } = require('./helpers');
 const { credit, debit } = require('./ledger');
 const { pcredit, pdebit } = require('./partnerWallet');
+const { notifyPartner } = require('./notify');
+const money = (p) => '₹' + (p / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 /**
  * A customer pays a partner straight from the wallet (earned income only, the same rule as transfers).
@@ -12,6 +14,8 @@ async function payPartner(user, partner, amount, userNote, partnerNote, referenc
   try { await pcredit(partner._id, amount, 'credit', partnerNote, 'user', reference); }
   catch (e) { await credit(null, { userId: user._id, amount, bucket: 'earned', type: 'transfer_refund', note: 'Partner payment failed, refunded', relatedId: reference }).catch(() => {}); throw e; }
   await Wallet.updateOne({ user: user._id }, { $inc: { totalTransfers: amount } }).catch(() => {});
+  // An order has its own "New order" notice, so only direct payments and booking advances are announced here.
+  if (!/^KLO/.test(reference || '')) await notifyPartner(partner._id, 'Payment received', `${money(amount)} from ${user.name} (${user.userId}) is in your wallet`, '/partner-portal/wallet');
 }
 
 // Money goes back to the customer's earned income, and is taken from the partner wallet (which may go below zero if the partner already withdrew it).
@@ -54,5 +58,6 @@ async function cancelOrder(o, note, by) {
   await restoreStock(o.items.map((i) => ({ product: i.product, qty: i.qty, track: true })));
   o.status = 'cancelled'; o.refunded = true; o.remarks = note || o.remarks; o.timeline.push({ status: 'cancelled', note: `${note || ''} (${by})`.trim() }); await o.save();
   await Notification.create({ user: o.user, title: `Order ${o.orderId} cancelled`, body: 'The amount was returned to your wallet.', link: '/orders' }).catch(() => {});
+  if (by !== 'partner') await notifyPartner(o.partner, `Order ${o.orderId} cancelled`, `${by === 'admin' ? 'Cancelled by the administrator' : 'Cancelled by the customer'}. ${money(o.total)} was returned to the customer from your wallet.`, '/partner-portal/dashboard');
 }
 module.exports = { payPartner, refundToUser, refundBooking, reserveStock, restoreStock, cancelOrder, orderRef: () => ids.txn('POD') };

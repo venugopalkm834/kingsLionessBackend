@@ -5,6 +5,7 @@ const { Vendor, UploadedFile, VendorTxn, VendorWithdrawal } = require('../models
 const { ids, HttpError, asyncH, enc, inr } = require('../utils/helpers');
 const { newVendorId, vdebit, vcredit } = require('../utils/vendorWallet');
 const { signVendor, vendorAuth, validate, uploadImage, upload } = require('../middleware');
+const { mountNotices } = require('../utils/notify');
 const fs = require('fs'); const pathMod = require('path');
 const { notifyAdmin, getSettings } = require('../utils/ledger');
 const { resolveMapLink } = require('../utils/maplink');
@@ -117,6 +118,8 @@ r.post('/password', validate(z.object({ current: z.string().min(1), password: pw
   if (!(await bcrypt.compare(req.body.current, v.passwordHash))) throw new HttpError(400, 'Current password is wrong');
   v.passwordHash = await bcrypt.hash(req.body.password, 12); await v.save(); res.json({ ok: true });
 }));
+
+mountNotices(r, 'vendor', (req) => req.vendor._id);
 
 // An unknown vendor path must answer 404, not fall through to the customer router (which answers 401 and logs the vendor out).
 r.use((req, res, next) => next(new HttpError(404, 'This vendor feature is not available on the server yet. Deploy the latest API.')));

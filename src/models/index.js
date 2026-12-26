@@ -133,7 +133,7 @@ mr.index({ user: 1, month: 1 }, { unique: true }); // one month-end credit per u
 const MonthlyReturn = model('MonthlyReturn', mr);
 
 const Notification = model('Notification', new Schema({
-  user: { ...ref('User'), index: true }, forAdmin: { type: Boolean, default: false }, title: String, body: String, read: { type: Boolean, default: false }, link: String,
+  user: { ...ref('User'), index: true }, partner: { ...ref('Partner'), index: true }, vendor: { ...ref('Vendor'), index: true }, forAdmin: { type: Boolean, default: false }, title: String, body: String, read: { type: Boolean, default: false }, link: String,
 }, T));
 const ApplicationSetting = model('ApplicationSetting', new Schema({ key: { type: String, unique: true }, data: Schema.Types.Mixed }, T));
 const AuditLog = model('AuditLog', new Schema({ actor: ref('User'), action: String, target: String, reason: String, meta: Schema.Types.Mixed, ip: String }, T));
