@@ -27,9 +27,9 @@ async function creditPlans(s, date) {
         await withTx(async (ses) => {
           await PlanCredit.create([{ plan: p._id, user: p.user, day, date, amount }], { session: ses });
           await DailyReturn.findOneAndUpdate({ user: p.user, date }, { $inc: { amount, basis: p.principal }, $setOnInsert: { ratePercent: pct, monthlyPercent: s.inputMode === 'monthly' ? s.monthlyPercent : null } }, { upsert: true, session: ses });
-          if (amount > 0) await credit(ses, { userId: p.user, amount, type: 'return', bucket: 'earned', note: `Daily earning ${pct.toFixed(4)}% on deposit of ${inr(p.principal)} (day ${day} of ${p.days})`, relatedId: `${p._id}:${day}`, totals: { totalReturns: amount } });
+          if (amount > 0) await credit(ses, { userId: p.user, amount, type: 'return', bucket: 'earned', note: `Daily earning ${pct.toFixed(4)}% (day ${day} of ${p.days})`, relatedId: `${p._id}:${day}`, totals: { totalReturns: amount } });
           await EarningPlan.updateOne({ _id: p._id }, { $max: { paidDays: day }, $inc: { totalPaid: amount }, ...(day >= p.days ? { $set: { status: 'done' } } : {}) }, { session: ses });
-          if (amount > 0) await notify(ses, p.user, 'Daily earning credited', `${inr(amount)} · day ${day} of ${p.days} on your deposit of ${inr(p.principal)}`, '/wallet');
+          if (amount > 0) await notify(ses, p.user, 'Daily earning credited', `${inr(amount)} · day ${day} of ${p.days}`, '/wallet');
         });
         credited++; total += amount;
       } catch (e) {
@@ -78,8 +78,8 @@ async function runMonthEnd({ force = false } = {}) {
       try {
         await withTx(async (ses) => {
           await MonthlyReturn.create([{ user: w.user, month, basis: w.principal, percent: Number(s.percent), amount }], { session: ses });
-          await credit(ses, { userId: w.user, amount, type: 'return', bucket: 'earned', note: `Month-end principal return ${s.percent}% for ${month}`, relatedId: 'M' + month, totals: { totalReturns: amount } });
-          await notify(ses, w.user, 'Month-end principal return credited', `${inr(amount)} for ${month}`, '/wallet');
+          await credit(ses, { userId: w.user, amount, type: 'return', bucket: 'earned', note: `Month-end return ${s.percent}% for ${month}`, relatedId: 'M' + month, totals: { totalReturns: amount } });
+          await notify(ses, w.user, 'Month-end return credited', `${inr(amount)} for ${month}`, '/wallet');
         });
         out.credited++; out.total += amount;
       } catch (e) { if (e.code === 11000 || /E11000/.test(e.message)) out.duplicates++; else throw e; }

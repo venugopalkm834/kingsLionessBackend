@@ -246,7 +246,7 @@ r.post('/wallet/withdrawals', validate(z.object({ amount: amt, bankId: z.string(
     const lock = lockInfo(s.wallet.principalLock, w);
     const withdrawable = Math.max(0, lock.locked ? w.earned : w.balance);
     if (amount > withdrawable) throw new HttpError(400, lock.locked
-      ? `Your principal is locked${lock.unlockAt ? ' until ' + fmtDate(lock.unlockAt) : ''}. Only earned income can be withdrawn now: ${inr(w.earned)} available.`
+      ? `Your Franchise partner wallet is locked${lock.unlockAt ? ' until ' + fmtDate(lock.unlockAt) : ''}. Only your Easy rent wallet can be withdrawn now: ${inr(w.earned)} available.`
       : 'Insufficient balance');
     const e = Math.min(w.earned, amount); const p = amount - e; // earned income is used first
     const [doc] = await Withdrawal.create([{ user: req.user._id, bank: bank._id, amount, fee: f.fee, net: f.net, notes, idemKey: key,
@@ -285,7 +285,7 @@ r.get('/wallet/lookup', asyncH(async (req, res) => {
 // Debit and credit happen in one database transaction. Without a replica set (no transactions) the debit is refunded if the credit fails.
 r.post('/wallet/transfers', validate(z.object({ by: z.enum(['userId', 'mobile', 'walletId']).default('userId'), value: z.string().optional(), walletId: z.string().optional(), source: z.enum(['principal', 'earned']).default('earned'), amount: amt, note: z.string().max(200).optional() })), asyncH(async (req, res) => {
   const { amount, note, source } = req.body; const by = req.body.by; const value = req.body.value || req.body.walletId; const key = idem(req);
-  if (source !== 'earned') throw new HttpError(400, 'Principal cannot be transferred. Only earned income can be transferred.');
+  if (source !== 'earned') throw new HttpError(400, 'The Franchise partner wallet cannot be transferred. Only your Easy rent wallet can be transferred.');
   if (by !== 'mobile' && PARTNER_ID.test(String(value || '').trim())) {
     const p = await findPartner(value); const reference = ids.txn('PPY'); const label = p.businessName || p.name;
     await payPartner(req.user, p, amount, `To partner ${p.partnerId} ${label}`, `Payment from ${req.user.name} (${req.user.userId})${note ? ' - ' + note : ''}`, reference);

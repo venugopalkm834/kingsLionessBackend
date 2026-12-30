@@ -411,7 +411,7 @@ r.put('/wallets/:userId/lock', validate(z.object({ mode: z.enum(['unlock', 'defa
   if (!w) throw new HttpError(404, 'Wallet not found');
   const info = lockInfo((await getSettings()).wallet.principalLock, w);
   await audit(req.user._id, 'wallet.lock', String(req.params.userId), mode, { unlockAt: info.unlockAt }, req.ip);
-  await M.Notification.create({ user: w.user, title: info.locked ? 'Principal lock updated' : 'Principal unlocked', body: info.locked && info.unlockAt ? 'Your principal unlocks on ' + info.unlockAt.toISOString().slice(0, 10) : 'Your full balance can now be withdrawn.', link: '/wallet' });
+  await M.Notification.create({ user: w.user, title: info.locked ? 'Franchise partner wallet lock updated' : 'Franchise partner wallet unlocked', body: info.locked && info.unlockAt ? 'Your Franchise partner wallet unlocks on ' + info.unlockAt.toISOString().slice(0, 10) : 'Your full balance can now be withdrawn.', link: '/wallet' });
   res.json({ ...w.toObject(), lock: info });
 }));
 const findByRef = async (ref) => {
