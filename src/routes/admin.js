@@ -380,13 +380,13 @@ r.patch('/transfers/:id', validate(z.object({ status: z.enum(['completed', 'reje
     const t = await M.Transfer.findOneAndUpdate({ _id: req.params.id, status: 'pending' }, { status: req.body.status, remarks: req.body.remarks, reviewedBy: req.user._id }, { new: true, session: s });
     if (!t) throw new HttpError(409, 'Already processed');
     if (t.status === 'completed') {
-      await credit(s, { userId: t.to, amount: t.amount, bucket: 'earned', type: 'transfer_in', note: `From ${(await M.User.findById(t.from).session(s))?.userId} (earned income)`, relatedId: t.reference });
+      await credit(s, { userId: t.to, amount: t.amount, bucket: 'earned', type: 'transfer_in', note: `From ${(await M.User.findById(t.from).session(s))?.userId} (Easy rent wallet)`, relatedId: t.reference });
       await M.Wallet.updateOne({ user: t.from }, { $inc: { totalTransfers: t.amount } }, { session: s });
-      await notify(s, t.to, 'Funds received', `${inr(t.amount)} earned income`, '/wallet');
+      await notify(s, t.to, 'Funds received', `${inr(t.amount)} Easy rent wallet`, '/wallet');
       await notify(s, t.from, 'Transfer approved', `${inr(t.amount)} sent to ${to.userId}`, '/wallet');
     } else {
       await credit(s, { userId: t.from, amount: t.amount, bucket: 'earned', type: 'transfer_refund', note: 'Transfer rejected, refunded', relatedId: t.reference });
-      await notify(s, t.from, 'Transfer rejected', t.remarks || `${inr(t.amount)} refunded to your earned income`, '/wallet');
+      await notify(s, t.from, 'Transfer rejected', t.remarks || `${inr(t.amount)} refunded to your Easy rent wallet`, '/wallet');
     }
     return t;
   });
@@ -411,7 +411,7 @@ r.put('/wallets/:userId/lock', validate(z.object({ mode: z.enum(['unlock', 'defa
   if (!w) throw new HttpError(404, 'Wallet not found');
   const info = lockInfo((await getSettings()).wallet.principalLock, w);
   await audit(req.user._id, 'wallet.lock', String(req.params.userId), mode, { unlockAt: info.unlockAt }, req.ip);
-  await M.Notification.create({ user: w.user, title: info.locked ? 'Franchise partner wallet lock updated' : 'Franchise partner wallet unlocked', body: info.locked && info.unlockAt ? 'Your Franchise partner wallet unlocks on ' + info.unlockAt.toISOString().slice(0, 10) : 'Your full balance can now be withdrawn.', link: '/wallet' });
+  await M.Notification.create({ user: w.user, title: info.locked ? 'Franchise wallet lock updated' : 'Franchise wallet unlocked', body: info.locked && info.unlockAt ? 'Your Franchise wallet unlocks on ' + info.unlockAt.toISOString().slice(0, 10) : 'Your full balance can now be withdrawn.', link: '/wallet' });
   res.json({ ...w.toObject(), lock: info });
 }));
 const findByRef = async (ref) => {

@@ -246,7 +246,7 @@ r.post('/wallet/withdrawals', validate(z.object({ amount: amt, bankId: z.string(
     const lock = lockInfo(s.wallet.principalLock, w);
     const withdrawable = Math.max(0, lock.locked ? w.earned : w.balance);
     if (amount > withdrawable) throw new HttpError(400, lock.locked
-      ? `Your Franchise partner wallet is locked${lock.unlockAt ? ' until ' + fmtDate(lock.unlockAt) : ''}. Only your Easy rent wallet can be withdrawn now: ${inr(w.earned)} available.`
+      ? `Your Franchise wallet is locked${lock.unlockAt ? ' until ' + fmtDate(lock.unlockAt) : ''}. Only your Easy rent wallet can be withdrawn now: ${inr(w.earned)} available.`
       : 'Insufficient balance');
     const e = Math.min(w.earned, amount); const p = amount - e; // earned income is used first
     const [doc] = await Withdrawal.create([{ user: req.user._id, bank: bank._id, amount, fee: f.fee, net: f.net, notes, idemKey: key,
@@ -285,7 +285,7 @@ r.get('/wallet/lookup', asyncH(async (req, res) => {
 // Debit and credit happen in one database transaction. Without a replica set (no transactions) the debit is refunded if the credit fails.
 r.post('/wallet/transfers', validate(z.object({ by: z.enum(['userId', 'mobile', 'walletId']).default('userId'), value: z.string().optional(), walletId: z.string().optional(), source: z.enum(['principal', 'earned']).default('earned'), amount: amt, note: z.string().max(200).optional() })), asyncH(async (req, res) => {
   const { amount, note, source } = req.body; const by = req.body.by; const value = req.body.value || req.body.walletId; const key = idem(req);
-  if (source !== 'earned') throw new HttpError(400, 'The Franchise partner wallet cannot be transferred. Only your Easy rent wallet can be transferred.');
+  if (source !== 'earned') throw new HttpError(400, 'The Franchise wallet cannot be transferred. Only your Easy rent wallet can be transferred.');
   if (by !== 'mobile' && PARTNER_ID.test(String(value || '').trim())) {
     const p = await findPartner(value); const reference = ids.txn('PPY'); const label = p.businessName || p.name;
     await payPartner(req.user, p, amount, `To partner ${p.partnerId} ${label}`, `Payment from ${req.user.name} (${req.user.userId})${note ? ' - ' + note : ''}`, reference);
@@ -306,9 +306,9 @@ r.post('/wallet/transfers', validate(z.object({ by: z.enum(['userId', 'mobile', 
   const t = await withTx(async (s) => {
     const reference = ids.txn('TRF');
     const [tr] = await Transfer.create([{ reference, from: req.user._id, to: to._id, fromWalletId: req.user.walletId, toWalletId: to.walletId, amount, source: 'earned', note, status: 'completed', idemKey: key }], { session: s });
-    await debit(s, { userId: req.user._id, amount, policy: 'earned', type: 'transfer_out', note: `To ${to.userId} (earned income)`, relatedId: reference });
+    await debit(s, { userId: req.user._id, amount, policy: 'earned', type: 'transfer_out', note: `To ${to.userId} (Easy rent wallet)`, relatedId: reference });
     try {
-      await credit(s, { userId: to._id, amount, bucket: 'earned', type: 'transfer_in', note: `From ${req.user.userId} (earned income)`, relatedId: reference });
+      await credit(s, { userId: to._id, amount, bucket: 'earned', type: 'transfer_in', note: `From ${req.user.userId} (Easy rent wallet)`, relatedId: reference });
     } catch (e) {
       if (!s) { // no transaction to roll back: give the sender's money back by hand
         await credit(null, { userId: req.user._id, amount, bucket: 'earned', type: 'transfer_refund', note: 'Transfer failed, refunded', relatedId: reference }).catch(() => {});
@@ -360,18 +360,18 @@ r.delete('/banks/:id', asyncH(async (req, res) => {
 
 // ---------------- referrals ----------------
 r.get('/referrals', asyncH(async (req, res) => {
-  const [refs, comms, s, parent] = await Promise.all([Referral.find({ referrer: req.user._id }).populate('referred', 'name userId createdAt').sort({ createdAt: -1 }),
+  const [refs, comms, s, parent] = await Promise.all([Referral.find({ referrer: req.user._id }).populate('referred', 'name userId mobile createdAt').sort({ createdAt: -1 }),
     ReferralCommission.find({ referrer: req.user._id }), getSettings(), req.user.referredBy ? User.findById(req.user.referredBy).select('name userId') : null]);
   const sum = (st) => comms.filter((c) => st.includes(c.status)).reduce((a, c) => a + c.amount, 0);
   const by = (k) => comms.filter((c) => (c.kind || 'booking') === k && c.status === 'approved').reduce((a, c) => a + c.amount, 0);
   const kids = refs.filter((x) => x.referred);
   // second level: the people each of my direct referrals brought in
-  const grand = await Referral.find({ referrer: { $in: kids.map((k) => k.referred._id) } }).populate('referred', 'name userId');
+  const grand = await Referral.find({ referrer: { $in: kids.map((k) => k.referred._id) } }).populate('referred', 'name userId mobile');
   res.json({ code: req.user.referralCode, program: s.referral, parent: parent ? { name: parent.name, userId: parent.userId } : null,
     breakdown: { booking: by('booking'), deposit: by('deposit'), earning: by('earning') }, total: refs.length, earned: sum(['approved']), eligible: sum(['pending']),
     list: kids.map((x) => { const c = comms.filter((c2) => String(c2.referred) === String(x.referred._id));
-      const children = grand.filter((g) => String(g.referrer) === String(x.referred._id) && g.referred).map((g) => ({ name: g.referred.name, userId: g.referred.userId }));
-      return { name: x.referred.name, userId: x.referred.userId, joined: x.referred.createdAt, status: c.length ? 'active' : 'registered', children,
+      const children = grand.filter((g) => String(g.referrer) === String(x.referred._id) && g.referred).map((g) => ({ name: g.referred.name, userId: g.referred.userId, mobile: g.referred.mobile || '' }));
+      return { name: x.referred.name, userId: x.referred.userId, mobile: x.referred.mobile || '', joined: x.referred.createdAt, status: c.length ? 'active' : 'registered', children,
         commission: c.filter((k) => k.status === 'approved').reduce((a, b) => a + b.amount, 0), pendingCommission: c.filter((k) => k.status === 'pending').reduce((a, b) => a + b.amount, 0), commissionStatus: c[0]?.status || '—' }; }) });
 }));
 
